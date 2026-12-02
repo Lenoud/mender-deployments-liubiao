@@ -1,0 +1,1516 @@
+diff --git a/backend/services/deployments/api/http/api_deployments.go b/backend/services/deployments/api/http/api_deployments.go
+index f7e23524..ae891aa6 100644
+--- a/backend/services/deployments/api/http/api_deployments.go
++++ b/backend/services/deployments/api/http/api_deployments.go
+@@ -1131,6 +1131,10 @@ func (d *DeploymentsApiHandlers) createDeployment(
+ 	}
+ 
+ 	id, err := d.app.CreateDeployment(ctx, constructor)
++	if errors.Is(err, model.ErrPhaseNoDevices) { // liubiao: 某个阶段分不到设备
++		d.view.RenderError(c, err, http.StatusBadRequest)
++		return
++	}
+ 	switch err {
+ 	case nil:
+ 		location := fmt.Sprintf("%s/%s", ApiUrlManagement+ApiUrlManagementDeployments, id)
+@@ -1250,7 +1254,7 @@ func (d *DeploymentsApiHandlers) getDeploymentConstructorFromBody(
+ 		return nil, err
+ 	}
+ 
+-	// liubiao: 计划部署只支持单阶段，开始时间不能超过上限
++	// liubiao: 校验阶段比例与开始时间（按设备数的校验在创建时完成）
+ 	if err := constructor.ValidateSchedule(time.Now(), d.config.ScheduleMaxAhead); err != nil {
+ 		return nil, err
+ 	}
+diff --git a/backend/services/deployments/api/http/phases_liubiao_test.go b/backend/services/deployments/api/http/phases_liubiao_test.go
+new file mode 100644
+index 00000000..6a1a7695
+--- /dev/null
++++ b/backend/services/deployments/api/http/phases_liubiao_test.go
+@@ -0,0 +1,133 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package http
++
++import (
++	"context"
++	"net/http"
++	"testing"
++	"time"
++
++	"github.com/pkg/errors"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++
++	rtest "github.com/mendersoftware/mender-server/pkg/testing/rest"
++
++	mapp "github.com/mendersoftware/mender-server/services/deployments/app/mocks"
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++	"github.com/mendersoftware/mender-server/services/deployments/utils/restutil"
++	"github.com/mendersoftware/mender-server/services/deployments/utils/restutil/view"
++)
++
++// liubiao：多阶段发布的创建校验；按设备数分不到设备的阶段返回 400。
++func TestPostPhasedDeployment(t *testing.T) {
++	t.Parallel()
++	now := time.Now()
++	ts := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
++
++	testCases := []struct {
++		Name      string
++		Phases    []map[string]interface{}
++		AppErr    error
++		Code      int
++		ErrSubstr string
++	}{{
++		Name: "ok, frontend style two phases",
++		Phases: []map[string]interface{}{
++			{"batch_size": 10, "delay": 2, "delayUnit": "hours"},
++			{"start_ts": ts(2 * time.Hour)},
++		},
++		Code: http.StatusCreated,
++	}, {
++		Name: "ok, three phases",
++		Phases: []map[string]interface{}{
++			{"batch_size": 10, "start_ts": ts(time.Hour)},
++			{"batch_size": 30, "start_ts": ts(3 * time.Hour)},
++			{"start_ts": ts(6 * time.Hour)},
++		},
++		Code: http.StatusCreated,
++	}, {
++		Name: "error, a phase gets no devices",
++		Phases: []map[string]interface{}{
++			{"batch_size": 1},
++			{"start_ts": ts(time.Hour)},
++		},
++		AppErr:    errors.Wrap(model.ErrPhaseNoDevices, "阶段 1 按 1% 计算，5 台目标设备中分不到设备"),
++		Code:      http.StatusBadRequest,
++		ErrSubstr: "分不到设备",
++	}, {
++		Name: "error, later phase without start",
++		Phases: []map[string]interface{}{
++			{"batch_size": 10},
++			{},
++		},
++		Code:      http.StatusBadRequest,
++		ErrSubstr: "阶段 2 必须填写开始时间",
++	}, {
++		Name: "error, last phase too late",
++		Phases: []map[string]interface{}{
++			{"batch_size": 10},
++			{"start_ts": ts(80 * time.Hour)},
++		},
++		Code:      http.StatusBadRequest,
++		ErrSubstr: "最后一个阶段最多只能在第一个阶段开始后 72 小时开始",
++	}, {
++		Name: "error, sizes over 100",
++		Phases: []map[string]interface{}{
++			{"batch_size": 60},
++			{"batch_size": 60, "start_ts": ts(time.Hour)},
++		},
++		Code:      http.StatusBadRequest,
++		ErrSubstr: model.ErrPhaseTotalTooLarge.Error(),
++	}}
++	for _, tc := range testCases {
++		tc := tc
++		t.Run(tc.Name, func(t *testing.T) {
++			t.Parallel()
++			app := &mapp.App{}
++			app.On("CreateDeployment",
++				mock.MatchedBy(func(ctx context.Context) bool { return true }),
++				mock.MatchedBy(func(c *model.DeploymentConstructor) bool {
++					return len(c.Phases) == len(tc.Phases)
++				}),
++			).Return("foo", tc.AppErr)
++			d := NewDeploymentsApiHandlers(nil, new(view.RESTView), app, NewConfig())
++			router := setUpTestRouter()
++			router.POST(ApiUrlManagementDeployments, d.PostDeployment)
++			req := rtest.MakeTestRequest(&rtest.TestRequest{
++				Method: "POST",
++				Path:   "http://localhost" + ApiUrlManagementDeployments,
++				Body: map[string]interface{}{
++					"name":          "dev",
++					"artifact_name": "app-1.0",
++					"devices":       []string{"d1", "d2", "d3", "d4", "d5"},
++					"phases":        tc.Phases,
++				},
++			})
++
++			recorded := restutil.RunRequest(t, router, req)
++			assert.Equal(t, tc.Code, recorded.Recorder.Code)
++			if tc.ErrSubstr != "" {
++				assert.Contains(t, recorded.Recorder.Body.String(), tc.ErrSubstr)
++			}
++			if tc.Code == http.StatusCreated || tc.AppErr != nil {
++				app.AssertExpectations(t)
++			} else {
++				app.AssertNotCalled(t, "CreateDeployment", mock.Anything, mock.Anything)
++			}
++		})
++	}
++}
+diff --git a/backend/services/deployments/api/http/schedule_liubiao_test.go b/backend/services/deployments/api/http/schedule_liubiao_test.go
+index 1a22e78c..14f8729b 100644
+--- a/backend/services/deployments/api/http/schedule_liubiao_test.go
++++ b/backend/services/deployments/api/http/schedule_liubiao_test.go
+@@ -91,11 +91,10 @@ func TestPostScheduledDeployment(t *testing.T) {
+ 		Code:      http.StatusBadRequest,
+ 		ErrSubstr: model.ErrScheduleBatchSize.Error(),
+ 	}, {
+-		Name: "error, two phases",
++		Name: "ok, two phases (liubiao 0003)",
+ 		Body: body(append(phase(now.Add(time.Hour), map[string]interface{}{"batch_size": 50}),
+-			phase(now.Add(2*time.Hour), nil)...)),
+-		Code:      http.StatusBadRequest,
+-		ErrSubstr: model.ErrScheduleMultiplePhases.Error(),
++			phase(now.Add(2*time.Hour), map[string]interface{}{"batch_size": nil})...)),
++		Code: http.StatusCreated,
+ 	}}
+ 	for _, tc := range testCases {
+ 		tc := tc
+@@ -105,7 +104,7 @@ func TestPostScheduledDeployment(t *testing.T) {
+ 			app.On("CreateDeployment",
+ 				mock.MatchedBy(func(ctx context.Context) bool { return true }),
+ 				mock.MatchedBy(func(c *model.DeploymentConstructor) bool {
+-					return c.StartTime() != nil && len(c.Phases) == 1
++					return c.StartTime() != nil && len(c.Phases) >= 1
+ 				}),
+ 			).Return("foo", nil)
+ 			d := NewDeploymentsApiHandlers(nil, new(view.RESTView), app,
+diff --git a/backend/services/deployments/app/app.go b/backend/services/deployments/app/app.go
+index 6e5b3c63..b32b92c1 100644
+--- a/backend/services/deployments/app/app.go
++++ b/backend/services/deployments/app/app.go
+@@ -1236,6 +1236,12 @@ func (d *Deployments) CreateDeployment(ctx context.Context,
+ 		deployment.Groups = []string{constructor.Group}
+ 	}
+ 
++	// liubiao: 补全阶段（id、最后阶段比例、第一阶段开始时间），并按目标设备数校验
++	// 每个阶段至少分到 1 台设备（见 model/deployment_phases.go）
++	if err := deployment.NormalizePhases(); err != nil {
++		return "", err
++	}
++
+ 	// single device deployment case
+ 	if len(deployment.Groups) == 0 && len(constructor.Devices) == 1 {
+ 		groups, err := d.getDeploymentGroups(ctx, constructor.Devices)
+@@ -1452,6 +1458,11 @@ func (d *Deployments) getNewDeploymentForDevice(ctx context.Context,
+ 				lastDeployment = deploy.Created
+ 				continue
+ 			}
++			// liubiao: 分阶段发布按已开始阶段的名额先到先得；名额用完时返回“暂无更新”，
++			// 同样不跳过它去取更新的部署（见 phases_liubiao.go）
++			if deploy.IsPhased() {
++				return d.getPhasedDeploymentForDevice(ctx, deviceID, deploy, time.Now())
++			}
+ 			deviceDeployment, err := d.createDeviceDeploymentWithStatus(ctx,
+ 				deviceID, deploy, model.DeviceDeploymentStatusPending)
+ 			if err != nil {
+@@ -1468,6 +1479,17 @@ func (d *Deployments) getNewDeploymentForDevice(ctx context.Context,
+ func (d *Deployments) createDeviceDeploymentWithStatus(
+ 	ctx context.Context, deviceID string,
+ 	deployment *model.Deployment, status model.DeviceDeploymentStatus,
++) (*model.DeviceDeployment, error) {
++	return d.createDeviceDeployment(ctx, deviceID, deployment, status, false)
++}
++
++// createDeviceDeployment 是 createDeviceDeploymentWithStatus 的原实现。
++// liubiao: slotReserved 为 true 表示调用方已为本设备在 device_count 上占了名额
++// （分阶段发布，见 phases_liubiao.go），这里不再累加；用不上或写入失败时退还名额。
++func (d *Deployments) createDeviceDeployment(
++	ctx context.Context, deviceID string,
++	deployment *model.Deployment, status model.DeviceDeploymentStatus,
++	slotReserved bool,
+ ) (*model.DeviceDeployment, error) {
+ 	prevStatus := model.DeviceDeploymentStatusNull
+ 	deviceDeployment, err := d.db.GetDeviceDeployment(ctx, deployment.Id, deviceID, true)
+@@ -1491,8 +1513,19 @@ func (d *Deployments) createDeviceDeploymentWithStatus(
+ 		return nil, err
+ 	}
+ 
++	incrementDeviceCount := prevStatus == model.DeviceDeploymentStatusNull
++	if slotReserved {
++		if !incrementDeviceCount {
++			// 这台设备以前已计入 device_count（例如历史记录被删除后重新分配），退还名额
++			d.releaseDeploymentDeviceSlot(ctx, deployment.Id)
++		}
++		incrementDeviceCount = false
++	}
+ 	if err := d.db.InsertDeviceDeployment(ctx, deviceDeployment,
+-		prevStatus == model.DeviceDeploymentStatusNull); err != nil {
++		incrementDeviceCount); err != nil {
++		if slotReserved && prevStatus == model.DeviceDeploymentStatusNull {
++			d.releaseDeploymentDeviceSlot(ctx, deployment.Id)
++		}
+ 		return nil, err
+ 	}
+ 
+diff --git a/backend/services/deployments/app/phases_liubiao.go b/backend/services/deployments/app/phases_liubiao.go
+new file mode 100644
+index 00000000..7d7ed466
+--- /dev/null
++++ b/backend/services/deployments/app/phases_liubiao.go
+@@ -0,0 +1,69 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package app
++
++import (
++	"context"
++	"time"
++
++	"github.com/pkg/errors"
++
++	"github.com/mendersoftware/mender-server/pkg/log"
++
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++)
++
++// getPhasedDeploymentForDevice liubiao：多阶段发布时给设备分配部署。
++//
++// 已开始的各阶段名额之和是当前允许的设备数（model.Deployment.AllowedDeviceCount），
++// 设备先到先得：先在 device_count 上原子地占一个名额（device_count < 允许数时加 1），
++// 占到才创建设备部署；名额用完就返回“暂无更新”，并且不跳过这个部署去取更新的部署，
++// 理由与计划部署相同（跳过后设备装完新部署就再也找不到它）。
++// 正在重试的设备沿用原来的设备部署，不经过这里，不占新名额。
++func (d *Deployments) getPhasedDeploymentForDevice(
++	ctx context.Context,
++	deviceID string,
++	deploy *model.Deployment,
++	now time.Time,
++) (*model.Deployment, *model.DeviceDeployment, error) {
++	if err := d.setDeploymentDeviceCountIfUnset(ctx, deploy); err != nil {
++		return nil, nil, err
++	}
++	allowed := deploy.AllowedDeviceCount(now)
++	if *deploy.DeviceCount >= allowed {
++		return nil, nil, nil
++	}
++	reserved, err := d.db.ReserveDeploymentDeviceSlot(ctx, deploy.Id, allowed)
++	if err != nil {
++		return nil, nil, errors.Wrap(err, "failed to reserve a device slot in the current phase")
++	}
++	if !reserved {
++		return nil, nil, nil
++	}
++	deviceDeployment, err := d.createDeviceDeployment(ctx,
++		deviceID, deploy, model.DeviceDeploymentStatusPending, true)
++	if err != nil {
++		return nil, nil, err
++	}
++	return deploy, deviceDeployment, nil
++}
++
++// releaseDeploymentDeviceSlot liubiao：退还 getPhasedDeploymentForDevice 占用但没用上的名额。
++func (d *Deployments) releaseDeploymentDeviceSlot(ctx context.Context, deploymentID string) {
++	if err := d.db.IncrementDeploymentDeviceCount(ctx, deploymentID, -1); err != nil {
++		log.FromContext(ctx).Errorf("liubiao: failed to release device slot of deployment %s: %s",
++			deploymentID, err.Error())
++	}
++}
+diff --git a/backend/services/deployments/app/phases_liubiao_test.go b/backend/services/deployments/app/phases_liubiao_test.go
+new file mode 100644
+index 00000000..be2ec681
+--- /dev/null
++++ b/backend/services/deployments/app/phases_liubiao_test.go
+@@ -0,0 +1,206 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package app
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++	"github.com/mendersoftware/mender-server/services/deployments/store/mocks"
++	"github.com/mendersoftware/mender-server/services/deployments/store/mongo"
++)
++
++// liubiao：多阶段发布按已开始阶段的名额先到先得；名额用完返回“暂无更新”，
++// 不跳过它去取更新的部署。
++func TestGetNewDeploymentForDevicePhased(t *testing.T) {
++	t.Parallel()
++	now := time.Now()
++	created := now.Add(-3 * time.Hour)
++	started := now.Add(-time.Hour)
++	later := now.Add(time.Hour)
++
++	testCases := map[string]struct {
++		deviceCount  int
++		secondStart  time.Time
++		reserveLimit int  // 期望的允许数；0 表示不应尝试占名额
++		reserved     bool // ReserveDeploymentDeviceSlot 的结果
++		existing     bool // 已有（历史）设备部署记录
++		insertErr    error
++		skipToNewer  bool // 部署已分满，应跳到更新的部署
++		assigned     bool
++		releaseSlot  bool
++		err          bool
++	}{
++		"phase 1 has room: assign": {
++			deviceCount: 0, secondStart: later, reserveLimit: 1, reserved: true, assigned: true,
++		},
++		"phase 1 full, phase 2 not started: hold": {
++			deviceCount: 1, secondStart: later,
++		},
++		"phase 2 started: assign": {
++			deviceCount: 1, secondStart: started, reserveLimit: 10, reserved: true, assigned: true,
++		},
++		"slot taken by a concurrent device: hold": {
++			deviceCount: 0, secondStart: later, reserveLimit: 1, reserved: false,
++		},
++		"all devices assigned: skip to newer deployment": {
++			deviceCount: 10, secondStart: started, skipToNewer: true,
++		},
++		"insert fails: release slot": {
++			deviceCount: 0, secondStart: later, reserveLimit: 1, reserved: true,
++			insertErr: errors.New("boom"), releaseSlot: true, err: true,
++		},
++		"history record exists: release slot, still assign": {
++			deviceCount: 0, secondStart: later, reserveLimit: 1, reserved: true,
++			existing: true, releaseSlot: true, assigned: true,
++		},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			ctx := context.Background()
++			second := tc.secondStart
++			deploy := &model.Deployment{
++				DeploymentConstructor: &model.DeploymentConstructor{
++					Name: "foo", ArtifactName: "bar", Retries: 1,
++					Phases: []model.DeploymentPhase{
++						{Id: "p1", BatchSize: intPtr(10), StartTs: &created},
++						{Id: "p2", BatchSize: intPtr(90), StartTs: &second},
++					},
++				},
++				Id:          "dep",
++				Created:     &created,
++				DeviceCount: intPtr(tc.deviceCount),
++				MaxDevices:  10,
++				Status:      model.DeploymentStatusInProgress,
++				Stats:       model.NewDeviceDeploymentStats(),
++			}
++
++			db := &mocks.DataStore{}
++			db.On("FindLatestInactiveDeviceDeployment", ctx, "dev").Return(nil, nil)
++			db.On("FindNewerActiveDeployment", ctx, mock.AnythingOfType("*time.Time"), "dev").
++				Return(deploy, nil).Once()
++			if tc.skipToNewer {
++				db.On("FindNewerActiveDeployment", ctx, &created, "dev").
++					Return(nil, nil).Once()
++			}
++			if tc.reserveLimit > 0 {
++				db.On("ReserveDeploymentDeviceSlot", ctx, "dep", tc.reserveLimit).
++					Return(tc.reserved, nil).Once()
++			}
++			if tc.reserved {
++				var prev *model.DeviceDeployment
++				var prevErr error = mongo.ErrStorageNotFound
++				if tc.existing {
++					prev = model.NewDeviceDeployment("dev", "dep")
++					prev.Status = model.DeviceDeploymentStatusSuccess
++					prevErr = nil
++				}
++				db.On("GetDeviceDeployment", ctx, "dep", "dev", true).Return(prev, prevErr).Once()
++				db.On("InsertDeviceDeployment", ctx,
++					mock.MatchedBy(func(dd *model.DeviceDeployment) bool {
++						return dd.Status == model.DeviceDeploymentStatusPending &&
++							dd.Retries == 1 && dd.Attempts == 1
++					}), false).Return(tc.insertErr).Once()
++			}
++			if tc.releaseSlot {
++				db.On("IncrementDeploymentDeviceCount", ctx, "dep", -1).Return(nil).Once()
++			}
++
++			ds := NewDeployments(db, nil, 0, false)
++			deployment, dd, err := ds.getNewDeploymentForDevice(ctx, "dev")
++			if tc.err {
++				assert.Error(t, err)
++			} else {
++				assert.NoError(t, err)
++			}
++			if tc.assigned {
++				assert.Equal(t, deploy, deployment)
++				assert.NotNil(t, dd)
++			} else {
++				assert.Nil(t, deployment)
++				assert.Nil(t, dd)
++			}
++			if tc.reserveLimit == 0 {
++				db.AssertNotCalled(t, "ReserveDeploymentDeviceSlot",
++					mock.Anything, mock.Anything, mock.Anything)
++			}
++			if !tc.releaseSlot {
++				db.AssertNotCalled(t, "IncrementDeploymentDeviceCount",
++					mock.Anything, mock.Anything, mock.Anything)
++			}
++			db.AssertExpectations(t)
++		})
++	}
++}
++
++// liubiao：创建部署时补全阶段，并按设备数校验每个阶段至少 1 台设备。
++func TestCreateDeploymentPhases(t *testing.T) {
++	t.Parallel()
++	later := time.Now().Add(2 * time.Hour)
++	devices := []string{"d1", "d2", "d3", "d4", "d5"}
++
++	testCases := map[string]struct {
++		phases []model.DeploymentPhase
++		err    error
++	}{
++		"two phases": {
++			phases: []model.DeploymentPhase{{BatchSize: intPtr(40)}, {StartTs: &later}},
++		},
++		"phase without devices": {
++			phases: []model.DeploymentPhase{{BatchSize: intPtr(10)}, {StartTs: &later}},
++			err:    model.ErrPhaseNoDevices,
++		},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			ctx := context.Background()
++			db := &mocks.DataStore{}
++			db.On("ImagesByName", ctx, "bar").Return([]*model.Image{
++				model.NewImage("f826484e-1157-4109-af21-304e6d711560", &model.ImageMeta{},
++					&model.ArtifactMeta{Name: "bar", DeviceTypesCompatible: []string{"x86"}}, 10),
++			}, nil)
++			if tc.err == nil {
++				db.On("InsertDeployment", ctx, mock.MatchedBy(func(d *model.Deployment) bool {
++					return len(d.Phases) == 2 &&
++						d.Phases[0].Id != "" && d.Phases[1].Id != "" &&
++						d.Phases[0].StartTs != nil && d.Phases[0].StartTs.Equal(*d.Created) &&
++						*d.Phases[1].BatchSize == 60 &&
++						d.MaxDevices == 5 && d.Retries == 2
++				})).Return(nil).Once()
++			}
++			ds := NewDeployments(db, nil, 0, false)
++			_, err := ds.CreateDeployment(ctx, &model.DeploymentConstructor{
++				Name: "foo", ArtifactName: "bar", Devices: devices, Retries: 2, Phases: tc.phases,
++			})
++			if tc.err != nil {
++				assert.ErrorIs(t, err, tc.err)
++				db.AssertNotCalled(t, "InsertDeployment", mock.Anything, mock.Anything)
++			} else {
++				assert.NoError(t, err)
++			}
++			db.AssertExpectations(t)
++		})
++	}
++}
+diff --git a/backend/services/deployments/model/deployment.go b/backend/services/deployments/model/deployment.go
+index af34b2cc..e06d4a63 100644
+--- a/backend/services/deployments/model/deployment.go
++++ b/backend/services/deployments/model/deployment.go
+@@ -91,7 +91,7 @@ type DeploymentConstructor struct {
+ 	// When set the deployment will be created for all accepted devices from a given group
+ 	Group string `json:"-" bson:"-"`
+ 
+-	// liubiao: 计划部署的阶段定义（只支持一个阶段，见 deployment_schedule.go）
++	// liubiao: 计划部署与分阶段发布的阶段定义（见 deployment_schedule.go、deployment_phases.go）
+ 	Phases []DeploymentPhase `json:"phases,omitempty" bson:"phases,omitempty"`
+ 
+ 	// liubiao: 每台设备失败后最多重试的次数（总尝试次数 = Retries+1），见 deployment_retries.go
+@@ -271,11 +271,14 @@ func (d *Deployment) MarshalJSON() ([]byte, error) {
+ 		Type    DeploymentType `json:"type,omitempty"`
+ 		// liubiao: 未到开始时间的计划部署对外显示为 scheduled（数据库中仍是 pending）
+ 		Status DeploymentStatus `json:"status"`
++		// liubiao: 阶段补齐 batch_size、start_ts、id，并带上各阶段的 device_count
++		Phases []DeploymentPhase `json:"phases,omitempty"`
+ 	}{
+ 		Alias:   (*Alias)(d),
+ 		Devices: nil,
+ 		Type:    d.Type,
+ 		Status:  d.Status,
++		Phases:  d.PhasesView(),
+ 	}
+ 	if slim.Type == "" {
+ 		slim.Type = DeploymentTypeSoftware
+diff --git a/backend/services/deployments/model/deployment_phases.go b/backend/services/deployments/model/deployment_phases.go
+new file mode 100644
+index 00000000..a33bf3f3
+--- /dev/null
++++ b/backend/services/deployments/model/deployment_phases.go
+@@ -0,0 +1,161 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++// liubiao：分阶段发布（企业版的 phased deployments）。
++//
++// 每个阶段按 batch_size 分到一定数量的设备：非最后阶段向下取整（与前端
++// getPhaseDeviceCount 一致），最后一个阶段取剩余的全部设备，保证部署最终覆盖
++// 全部目标设备、能正常结束。已开始的各阶段名额累加成当前允许的设备数，设备轮询时
++// 先到先得；名额用完后返回“暂无更新”，等下一个阶段开始。
++
++package model
++
++import (
++	"fmt"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/pkg/errors"
++)
++
++// ErrPhaseNoDevices 表示按目标设备数计算，某个阶段分不到设备。
++var ErrPhaseNoDevices = errors.New("每个阶段至少需要 1 台设备")
++
++// IsPhased 判断是否为多阶段发布。
++func (d *Deployment) IsPhased() bool {
++	return d != nil && d.DeploymentConstructor != nil && len(d.Phases) > 1
++}
++
++// phaseBatchSizes 返回各阶段实际使用的比例：非最后阶段取 batch_size（未填按 0），
++// 最后一个阶段取剩余比例。
++func (d *Deployment) phaseBatchSizes() []int {
++	n := len(d.Phases)
++	sizes := make([]int, n)
++	sum := 0
++	for i := 0; i < n-1; i++ {
++		if size := d.Phases[i].BatchSize; size != nil {
++			sizes[i] = *size
++		}
++		sum += sizes[i]
++	}
++	if n > 0 {
++		sizes[n-1] = 100 - sum
++	}
++	return sizes
++}
++
++// PhaseQuotas 返回各阶段分到的设备数（以 MaxDevices 为总数）：
++// 非最后阶段 floor(总数*比例/100)，最后一个阶段为剩余全部设备。
++func (d *Deployment) PhaseQuotas() []int {
++	if d == nil || d.DeploymentConstructor == nil || len(d.Phases) == 0 {
++		return nil
++	}
++	sizes := d.phaseBatchSizes()
++	quotas := make([]int, len(sizes))
++	assigned := 0
++	for i := 0; i < len(sizes)-1; i++ {
++		quotas[i] = d.MaxDevices * sizes[i] / 100
++		assigned += quotas[i]
++	}
++	if rest := d.MaxDevices - assigned; rest > 0 {
++		quotas[len(sizes)-1] = rest
++	}
++	return quotas
++}
++
++// AllowedDeviceCount 返回 now 时刻允许分到部署的设备总数：已开始的各阶段名额之和。
++// 第一个阶段没有开始时间时视为已开始（立即开始）。
++func (d *Deployment) AllowedDeviceCount(now time.Time) int {
++	quotas := d.PhaseQuotas()
++	allowed := 0
++	for i, quota := range quotas {
++		start := d.Phases[i].StartTs
++		if (start != nil && start.After(now)) || (i > 0 && start == nil) {
++			break
++		}
++		allowed += quota
++	}
++	return allowed
++}
++
++// NormalizePhases 在创建部署时补全阶段：生成 id，最后一个阶段的 batch_size 写成剩余比例，
++// 第一个阶段没有开始时间时写成创建时间；并按目标设备数（MaxDevices）校验每个阶段至少
++// 分到 1 台设备。需在 MaxDevices 和 Created 设置之后、写入数据库之前调用；
++// 不改变 DeploymentConstructorChecksum（已在之前按请求内容计算）。
++func (d *Deployment) NormalizePhases() error {
++	if d == nil || d.DeploymentConstructor == nil || len(d.Phases) == 0 {
++		return nil
++	}
++	sizes := d.phaseBatchSizes()
++	for i, quota := range d.PhaseQuotas() {
++		if quota < 1 {
++			return errors.Wrapf(ErrPhaseNoDevices, "阶段 %d 按 %d%% 计算，%d 台目标设备中分不到设备",
++				i+1, sizes[i], d.MaxDevices)
++		}
++	}
++	for i := range d.Phases {
++		phase := &d.Phases[i]
++		if phase.Id == "" {
++			phase.Id = uuid.NewString()
++		}
++		phase.DeviceCount = nil
++	}
++	last := sizes[len(sizes)-1]
++	d.Phases[len(d.Phases)-1].BatchSize = &last
++	if d.Phases[0].StartTs == nil && d.Created != nil {
++		start := *d.Created
++		d.Phases[0].StartTs = &start
++	}
++	return nil
++}
++
++// PhasesView 返回 API 输出用的阶段列表：补齐 batch_size、第一个阶段的 start_ts 和 id
++// （兼容补丁 0003 之前创建的单阶段计划部署），并按已分到部署的设备数（device_count）
++// 依次填满各阶段名额，算出每个阶段的 device_count。
++func (d *Deployment) PhasesView() []DeploymentPhase {
++	if d == nil || d.DeploymentConstructor == nil || len(d.Phases) == 0 {
++		return nil
++	}
++	sizes := d.phaseBatchSizes()
++	quotas := d.PhaseQuotas()
++	remaining := 0
++	if d.DeviceCount != nil {
++		remaining = *d.DeviceCount
++	}
++	view := make([]DeploymentPhase, len(d.Phases))
++	for i, phase := range d.Phases {
++		size := sizes[i]
++		count := remaining
++		if count > quotas[i] && i < len(d.Phases)-1 {
++			count = quotas[i]
++		}
++		if count < 0 {
++			count = 0
++		}
++		remaining -= count
++		view[i] = DeploymentPhase{
++			Id:          phase.Id,
++			BatchSize:   &size,
++			StartTs:     phase.StartTs,
++			DeviceCount: &count,
++		}
++		if view[i].Id == "" {
++			view[i].Id = fmt.Sprintf("%s-%d", d.Id, i+1)
++		}
++		if i == 0 && view[i].StartTs == nil {
++			view[i].StartTs = d.Created
++		}
++	}
++	return view
++}
+diff --git a/backend/services/deployments/model/deployment_phases_test.go b/backend/services/deployments/model/deployment_phases_test.go
+new file mode 100644
+index 00000000..44647e73
+--- /dev/null
++++ b/backend/services/deployments/model/deployment_phases_test.go
+@@ -0,0 +1,341 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package model
++
++import (
++	"encoding/json"
++	"testing"
++	"time"
++
++	"github.com/pkg/errors"
++	"github.com/stretchr/testify/assert"
++)
++
++func intP(i int) *int { return &i }
++
++func timeP(t time.Time) *time.Time { return &t }
++
++func TestValidatePhases(t *testing.T) {
++	t.Parallel()
++	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
++	h := func(n float64) *time.Time { return timeP(now.Add(time.Duration(n * float64(time.Hour)))) }
++	p := func(batch *int, start *time.Time) DeploymentPhase {
++		return DeploymentPhase{BatchSize: batch, StartTs: start}
++	}
++
++	testCases := map[string]struct {
++		phases []DeploymentPhase
++		err    string
++	}{
++		"ok, two phases, first immediate": {
++			phases: []DeploymentPhase{p(intP(10), nil), p(nil, h(2))},
++		},
++		"ok, three phases, last batch given": {
++			phases: []DeploymentPhase{p(intP(20), h(1)), p(intP(30), h(3)), p(intP(50), h(5))},
++		},
++		"ok, later phase in the past (client clock behind)": {
++			phases: []DeploymentPhase{p(intP(50), nil), p(nil, h(-0.1))},
++		},
++		"ok, last phase 72h after a scheduled first phase": {
++			phases: []DeploymentPhase{p(intP(50), h(48)), p(nil, h(119))},
++		},
++		"ok, phases summing below 100 with last given": {
++			phases: []DeploymentPhase{p(intP(10), nil), p(intP(20), h(1))},
++		},
++		"error, non-last phase without batch_size": {
++			phases: []DeploymentPhase{p(nil, nil), p(nil, h(1))},
++			err:    "阶段 1 必须填写 batch_size",
++		},
++		"error, batch_size zero": {
++			phases: []DeploymentPhase{p(intP(0), nil), p(nil, h(1))},
++			err:    "阶段 1 的 batch_size 必须在 1～100 之间",
++		},
++		"error, batch_size above 100": {
++			phases: []DeploymentPhase{p(intP(10), nil), p(intP(101), h(1))},
++			err:    "阶段 2 的 batch_size 必须在 1～100 之间",
++		},
++		"error, nothing left for last phase": {
++			phases: []DeploymentPhase{p(intP(50), nil), p(intP(50), h(1)), p(nil, h(2))},
++			err:    ErrPhaseNoRemainder.Error(),
++		},
++		"error, total above 100": {
++			phases: []DeploymentPhase{p(intP(60), nil), p(intP(50), h(1))},
++			err:    ErrPhaseTotalTooLarge.Error(),
++		},
++		"error, later phase without start_ts": {
++			phases: []DeploymentPhase{p(intP(10), nil), p(nil, nil)},
++			err:    "阶段 2 必须填写开始时间 start_ts",
++		},
++		"error, start times not increasing": {
++			phases: []DeploymentPhase{p(intP(10), h(2)), p(nil, h(2))},
++			err:    "阶段 2 的开始时间必须晚于阶段 1",
++		},
++		"error, first phase too far ahead": {
++			phases: []DeploymentPhase{p(intP(10), h(73)), p(nil, h(74))},
++			err:    "计划开始时间最多只能在 72 小时之后",
++		},
++		"error, last phase too far after first": {
++			phases: []DeploymentPhase{p(intP(10), nil), p(nil, h(73))},
++			err:    "最后一个阶段最多只能在第一个阶段开始后 72 小时开始",
++		},
++		"error, last phase too far after scheduled first": {
++			phases: []DeploymentPhase{p(intP(50), h(48)), p(nil, h(121))},
++			err:    "最后一个阶段最多只能在第一个阶段开始后 72 小时开始",
++		},
++		"error, single partial phase": {
++			phases: []DeploymentPhase{p(intP(50), nil)},
++			err:    ErrScheduleBatchSize.Error(),
++		},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			c := DeploymentConstructor{Name: "foo", ArtifactName: "bar", Phases: tc.phases}
++			err := c.ValidateSchedule(now, 72*time.Hour)
++			if tc.err == "" {
++				assert.NoError(t, err)
++			} else if assert.Error(t, err) {
++				assert.Contains(t, err.Error(), tc.err)
++			}
++		})
++	}
++}
++
++// 非最后阶段向下取整（与前端 getPhaseDeviceCount 一致），最后一个阶段取剩余全部设备。
++func TestPhaseQuotas(t *testing.T) {
++	t.Parallel()
++	testCases := map[string]struct {
++		devices int
++		batches []*int
++		quotas  []int
++	}{
++		"single phase":                    {devices: 1, batches: []*int{nil}, quotas: []int{1}},
++		"10 devices, 10% then rest":       {devices: 10, batches: []*int{intP(10), nil}, quotas: []int{1, 9}},
++		"7 devices, 30/30/rest":           {devices: 7, batches: []*int{intP(30), intP(30), nil}, quotas: []int{2, 2, 3}},
++		"10 devices, 15/15/rest":          {devices: 10, batches: []*int{intP(15), intP(15), nil}, quotas: []int{1, 1, 8}},
++		"100 devices, 1/1/rest":           {devices: 100, batches: []*int{intP(1), intP(1), nil}, quotas: []int{1, 1, 98}},
++		"3 devices, 33/rest: first empty": {devices: 3, batches: []*int{intP(33), nil}, quotas: []int{0, 3}},
++		"last batch given is ignored":     {devices: 10, batches: []*int{intP(20), intP(30)}, quotas: []int{2, 8}},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			phases := make([]DeploymentPhase, len(tc.batches))
++			for i, b := range tc.batches {
++				phases[i].BatchSize = b
++			}
++			d := &Deployment{
++				DeploymentConstructor: &DeploymentConstructor{Phases: phases},
++				MaxDevices:            tc.devices,
++			}
++			assert.Equal(t, tc.quotas, d.PhaseQuotas())
++		})
++	}
++}
++
++func TestAllowedDeviceCount(t *testing.T) {
++	t.Parallel()
++	now := time.Now()
++	phases := func(starts ...*time.Time) []DeploymentPhase {
++		out := make([]DeploymentPhase, len(starts))
++		for i, s := range starts {
++			out[i] = DeploymentPhase{BatchSize: intP(20), StartTs: s}
++		}
++		return out
++	}
++	testCases := map[string]struct {
++		phases  []DeploymentPhase
++		allowed int
++	}{
++		"first immediate, second later": {
++			phases: phases(nil, timeP(now.Add(time.Hour))), allowed: 2,
++		},
++		"first started, second later": {
++			phases: phases(timeP(now.Add(-time.Hour)), timeP(now.Add(time.Hour))), allowed: 2,
++		},
++		"two of three started": {
++			phases: phases(timeP(now.Add(-2*time.Hour)), timeP(now.Add(-time.Hour)),
++				timeP(now.Add(time.Hour))),
++			allowed: 4,
++		},
++		"all started": {
++			phases: phases(timeP(now.Add(-2*time.Hour)), timeP(now.Add(-time.Hour)),
++				timeP(now.Add(-time.Minute))),
++			allowed: 10,
++		},
++		"first not started": {
++			phases: phases(timeP(now.Add(time.Hour)), timeP(now.Add(2*time.Hour))), allowed: 0,
++		},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			d := &Deployment{
++				DeploymentConstructor: &DeploymentConstructor{Phases: tc.phases},
++				MaxDevices:            10,
++			}
++			assert.Equal(t, tc.allowed, d.AllowedDeviceCount(now))
++		})
++	}
++}
++
++func TestNormalizePhases(t *testing.T) {
++	t.Parallel()
++	later := time.Now().Add(2 * time.Hour)
++
++	d, err := NewDeploymentFromConstructor(&DeploymentConstructor{
++		Name: "foo", ArtifactName: "bar",
++		Phases: []DeploymentPhase{{BatchSize: intP(30)}, {StartTs: &later, DeviceCount: intP(7)}},
++	})
++	assert.NoError(t, err)
++	checksum := d.DeploymentConstructorChecksum
++	d.MaxDevices = 10
++	assert.NoError(t, d.NormalizePhases())
++	assert.Equal(t, checksum, d.DeploymentConstructorChecksum)
++	if assert.Len(t, d.Phases, 2) {
++		assert.NotEmpty(t, d.Phases[0].Id)
++		assert.NotEmpty(t, d.Phases[1].Id)
++		assert.NotEqual(t, d.Phases[0].Id, d.Phases[1].Id)
++		assert.Equal(t, 70, *d.Phases[1].BatchSize)
++		if assert.NotNil(t, d.Phases[0].StartTs) {
++			assert.Equal(t, *d.Created, *d.Phases[0].StartTs)
++		}
++		assert.Nil(t, d.Phases[1].DeviceCount)
++	}
++
++	// 某个阶段分不到设备
++	d, err = NewDeploymentFromConstructor(&DeploymentConstructor{
++		Name: "foo", ArtifactName: "bar",
++		Phases: []DeploymentPhase{{BatchSize: intP(10)}, {StartTs: &later}},
++	})
++	assert.NoError(t, err)
++	d.MaxDevices = 5
++	err = d.NormalizePhases()
++	assert.True(t, errors.Is(err, ErrPhaseNoDevices))
++	assert.Contains(t, err.Error(), "阶段 1 按 10% 计算，5 台目标设备中分不到设备")
++
++	// 单阶段计划部署（0001 的格式）补成 100%
++	d, err = NewDeploymentFromConstructor(&DeploymentConstructor{
++		Name: "foo", ArtifactName: "bar", Phases: []DeploymentPhase{{StartTs: &later}},
++	})
++	assert.NoError(t, err)
++	d.MaxDevices = 1
++	assert.NoError(t, d.NormalizePhases())
++	assert.Equal(t, 100, *d.Phases[0].BatchSize)
++	assert.Equal(t, later, *d.Phases[0].StartTs)
++
++	// 没有阶段时不变
++	d, err = NewDeploymentFromConstructor(&DeploymentConstructor{Name: "foo", ArtifactName: "bar"})
++	assert.NoError(t, err)
++	assert.NoError(t, d.NormalizePhases())
++	assert.Empty(t, d.Phases)
++}
++
++// 接口输出的 phases 带 id、batch_size、start_ts、device_count，满足前端报告页。
++func TestPhasesViewJSON(t *testing.T) {
++	t.Parallel()
++	created := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
++	second := created.Add(2 * time.Hour)
++	newDeployment := func(deviceCount int, phases []DeploymentPhase) *Deployment {
++		return &Deployment{
++			DeploymentConstructor: &DeploymentConstructor{Name: "foo", ArtifactName: "bar", Phases: phases},
++			Id:                    "dep",
++			Created:               &created,
++			DeviceCount:           &deviceCount,
++			MaxDevices:            10,
++			Status:                DeploymentStatusInProgress,
++			Stats:                 NewDeviceDeploymentStats(),
++		}
++	}
++	normalized := func() []DeploymentPhase {
++		return []DeploymentPhase{
++			{Id: "p1", BatchSize: intP(30), StartTs: &created},
++			{Id: "p2", BatchSize: intP(70), StartTs: &second},
++		}
++	}
++
++	type outPhase struct {
++		Id          string     `json:"id"`
++		BatchSize   *int       `json:"batch_size"`
++		StartTs     *time.Time `json:"start_ts"`
++		DeviceCount *int       `json:"device_count"`
++	}
++	render := func(d *Deployment) []outPhase {
++		raw, err := json.Marshal(d)
++		assert.NoError(t, err)
++		var out struct {
++			Phases []outPhase `json:"phases"`
++		}
++		assert.NoError(t, json.Unmarshal(raw, &out))
++		return out.Phases
++	}
++	counts := func(phases []outPhase) []int {
++		out := []int{}
++		for _, p := range phases {
++			if assert.NotNil(t, p.DeviceCount) {
++				out = append(out, *p.DeviceCount)
++			}
++		}
++		return out
++	}
++
++	assert.Equal(t, []int{0, 0}, counts(render(newDeployment(0, normalized()))))
++	assert.Equal(t, []int{2, 0}, counts(render(newDeployment(2, normalized()))))
++	assert.Equal(t, []int{3, 5}, counts(render(newDeployment(8, normalized()))))
++	assert.Equal(t, []int{3, 7}, counts(render(newDeployment(10, normalized()))))
++
++	phases := render(newDeployment(4, normalized()))
++	if assert.Len(t, phases, 2) {
++		assert.Equal(t, "p1", phases[0].Id)
++		assert.Equal(t, 30, *phases[0].BatchSize)
++		assert.Equal(t, created, phases[0].StartTs.UTC())
++		assert.Equal(t, 70, *phases[1].BatchSize)
++		assert.Equal(t, second, phases[1].StartTs.UTC())
++	}
++
++	// 0003 之前创建的单阶段计划部署：补 id、batch_size；没有开始时间时用创建时间
++	legacy := render(newDeployment(1, []DeploymentPhase{{}}))
++	if assert.Len(t, legacy, 1) {
++		assert.Equal(t, "dep-1", legacy[0].Id)
++		assert.Equal(t, 100, *legacy[0].BatchSize)
++		assert.Equal(t, created, legacy[0].StartTs.UTC())
++		assert.Equal(t, 1, *legacy[0].DeviceCount)
++	}
++
++	// 没有阶段的部署不输出 phases
++	assert.Empty(t, render(newDeployment(1, nil)))
++}
++
++// 前端（企业版向导）提交的多阶段格式：第一阶段不带开始时间，后续阶段带 delay/delayUnit。
++func TestDecodeFrontendPhasedPayload(t *testing.T) {
++	t.Parallel()
++	now := time.Now().UTC()
++	body := `{"name":"dev","artifact_name":"app-1.0","devices":["d1","d2"],"retries":2,` +
++		`"phases":[{"batch_size":50,"delay":2,"delayUnit":"hours"},` +
++		`{"start_ts":"` + now.Add(2*time.Hour).Format(time.RFC3339Nano) + `"}]}`
++	var c DeploymentConstructor
++	assert.NoError(t, json.Unmarshal([]byte(body), &c))
++	assert.NoError(t, c.ValidateNew())
++	assert.NoError(t, c.ValidateSchedule(now, 72*time.Hour))
++	if assert.Len(t, c.Phases, 2) {
++		assert.Nil(t, c.Phases[0].StartTs)
++		assert.Equal(t, 50, *c.Phases[0].BatchSize)
++		assert.Nil(t, c.Phases[1].BatchSize)
++	}
++	assert.Equal(t, 2, c.Retries)
++}
+diff --git a/backend/services/deployments/model/deployment_schedule.go b/backend/services/deployments/model/deployment_schedule.go
+index a1a52fa0..a8c9b01a 100644
+--- a/backend/services/deployments/model/deployment_schedule.go
++++ b/backend/services/deployments/model/deployment_schedule.go
+@@ -12,9 +12,10 @@
+ //    See the License for the specific language governing permissions and
+ //    limitations under the License.
+ 
+-// liubiao：计划部署（单阶段定时开始），仿照 Mender 企业版的做法：
++// liubiao：计划部署与分阶段发布，仿照 Mender 企业版的做法：
+ // 部署在创建时就写入数据库，设备在开始时间之前取更新时不下发；
+-// 到点后由设备下一次轮询取走。只支持一个阶段，不支持分批发布。
++// 到点后由设备下一次轮询取走。多个阶段时按已开始阶段的名额先到先得，
++// 见 deployment_phases.go。
+ 
+ package model
+ 
+@@ -31,23 +32,29 @@ const DeploymentStatusScheduled DeploymentStatus = "scheduled"
+ // ScheduleBatchSizeAll 是单阶段计划部署唯一允许的批次比例。
+ const ScheduleBatchSizeAll = 100
+ 
+-// DeploymentPhase 与企业版 API 的阶段字段兼容（只取开源需要的部分）。
+-// 前端会额外发送 delay 等字段，解码时忽略。
++// DeploymentPhase 与企业版 API 的阶段字段兼容。
++// 前端会额外发送 delay、delayUnit 等字段，解码时忽略。
+ type DeploymentPhase struct {
+-	// BatchSize 本阶段覆盖的设备百分比；计划部署只允许不填或 100
++	// Id 创建部署时生成
++	Id string `json:"id,omitempty" bson:"id,omitempty"`
++	// BatchSize 本阶段覆盖的设备百分比；最后一个阶段可不填（表示剩余全部设备），
++	// 创建时补成剩余比例；单阶段只允许不填或 100
+ 	BatchSize *int `json:"batch_size,omitempty" bson:"batch_size,omitempty"`
+-	// StartTs 本阶段开始时间；不填表示立即开始
++	// StartTs 本阶段开始时间；只有第一个阶段可不填（表示立即开始），创建时补成创建时间
+ 	StartTs *time.Time `json:"start_ts,omitempty" bson:"start_ts,omitempty"`
++	// DeviceCount 只用于 API 输出：本阶段已经分到部署的设备数，不写入数据库
++	DeviceCount *int `json:"device_count,omitempty" bson:"-"`
+ }
+ 
+ var (
+-	ErrScheduleMultiplePhases = errors.New(
+-		"计划部署只支持一个阶段（定时开始），不支持分批发布")
+ 	ErrScheduleBatchSize = errors.New(
+-		"计划部署的阶段必须覆盖全部设备（batch_size 不填或为 100）")
++		"只有一个阶段时必须覆盖全部设备（batch_size 不填或为 100）")
++	ErrPhaseNoRemainder = errors.New(
++		"除最后一个阶段外，各阶段的 batch_size 之和必须小于 100（最后一个阶段要留有设备）")
++	ErrPhaseTotalTooLarge = errors.New("各阶段的 batch_size 之和不能超过 100")
+ )
+ 
+-// StartTime 返回计划开始时间；没有设置时返回 nil（立即开始）。
++// StartTime 返回计划开始时间（第一个阶段）；没有设置时返回 nil（立即开始）。
+ func (c DeploymentConstructor) StartTime() *time.Time {
+ 	if len(c.Phases) == 0 {
+ 		return nil
+@@ -55,29 +62,88 @@ func (c DeploymentConstructor) StartTime() *time.Time {
+ 	return c.Phases[0].StartTs
+ }
+ 
+-// ValidateSchedule 校验计划部署参数：只允许一个覆盖全部设备的阶段，
+-// 开始时间不能晚于 now+maxAhead（maxAhead<=0 表示不限制）。
+-// 开始时间早于当前时间等同于立即开始，允许提交。
++// ValidateSchedule 校验阶段参数中与设备数无关的部分（按设备数的校验在创建时由
++// Deployment.NormalizePhases 完成）：
++//   - 单阶段只允许覆盖全部设备；多阶段时除最后一个阶段外都要填 batch_size（1～99），
++//     这些阶段之和小于 100，全部阶段之和不超过 100；
++//   - 除第一个阶段外都要填 start_ts，且晚于上一个阶段；
++//   - 第一个阶段的开始时间不能晚于 now+maxAhead；最后一个阶段的开始时间不能晚于
++//     “第一个阶段开始时间（不填或已过去则为 now）+maxAhead”。maxAhead<=0 表示不限制。
++//
++// 开始时间早于当前时间等同于已经开始，允许提交。
+ func (c DeploymentConstructor) ValidateSchedule(now time.Time, maxAhead time.Duration) error {
+-	if len(c.Phases) == 0 {
++	n := len(c.Phases)
++	if n == 0 {
+ 		return nil
+ 	}
+-	if len(c.Phases) > 1 {
+-		return ErrScheduleMultiplePhases
++	if n == 1 {
++		if size := c.Phases[0].BatchSize; size != nil && *size != ScheduleBatchSizeAll {
++			return ErrScheduleBatchSize
++		}
++	} else if err := c.validatePhaseSizes(); err != nil {
++		return err
++	}
++
++	for i := 1; i < n; i++ {
++		start := c.Phases[i].StartTs
++		if start == nil {
++			return errors.Errorf("阶段 %d 必须填写开始时间 start_ts（只有第一个阶段可以不填，表示立即开始）", i+1)
++		}
++		if prev := c.Phases[i-1].StartTs; prev != nil && !start.After(*prev) {
++			return errors.Errorf("阶段 %d 的开始时间必须晚于阶段 %d", i+1, i)
++		}
+ 	}
+-	if size := c.Phases[0].BatchSize; size != nil && *size != ScheduleBatchSizeAll {
+-		return ErrScheduleBatchSize
++
++	if maxAhead <= 0 {
++		return nil
+ 	}
+-	start := c.StartTime()
+-	if start != nil && maxAhead > 0 && start.After(now.Add(maxAhead)) {
++	first := c.StartTime()
++	if first != nil && first.After(now.Add(maxAhead)) {
+ 		return errors.Errorf("计划开始时间最多只能在 %g 小时之后（收到 %s）",
+-			maxAhead.Hours(), start.Format(time.RFC3339))
++			maxAhead.Hours(), first.Format(time.RFC3339))
++	}
++	if n > 1 {
++		base := now
++		if first != nil && first.After(now) {
++			base = *first
++		}
++		last := *c.Phases[n-1].StartTs
++		if last.After(base.Add(maxAhead)) {
++			return errors.Errorf("最后一个阶段最多只能在第一个阶段开始后 %g 小时开始（收到 %s）",
++				maxAhead.Hours(), last.Format(time.RFC3339))
++		}
++	}
++	return nil
++}
++
++func (c DeploymentConstructor) validatePhaseSizes() error {
++	n := len(c.Phases)
++	sum := 0
++	for i, phase := range c.Phases {
++		isLast := i == n-1
++		if phase.BatchSize == nil {
++			if isLast {
++				continue
++			}
++			return errors.Errorf("阶段 %d 必须填写 batch_size（只有最后一个阶段可以不填，表示剩余设备）", i+1)
++		}
++		size := *phase.BatchSize
++		if size < 1 || size > 100 {
++			return errors.Errorf("阶段 %d 的 batch_size 必须在 1～100 之间（收到 %d）", i+1, size)
++		}
++		sum += size
++		if !isLast && sum >= 100 {
++			return ErrPhaseNoRemainder
++		}
++	}
++	if sum > 100 {
++		return ErrPhaseTotalTooLarge
+ 	}
+ 	return nil
+ }
+ 
+ // NotStartedAt 判断部署在 now 时刻是否仍是未开始的计划部署：
+-// 未结束，且设置了晚于 now 的开始时间。
++// 未结束，且第一个阶段设置了晚于 now 的开始时间。
+ func (d *Deployment) NotStartedAt(now time.Time) bool {
+ 	if d == nil || d.DeploymentConstructor == nil || d.Status == DeploymentStatusFinished {
+ 		return false
+diff --git a/backend/services/deployments/model/deployment_schedule_test.go b/backend/services/deployments/model/deployment_schedule_test.go
+index 2409e864..962cb5f1 100644
+--- a/backend/services/deployments/model/deployment_schedule_test.go
++++ b/backend/services/deployments/model/deployment_schedule_test.go
+@@ -52,9 +52,8 @@ func TestValidateSchedule(t *testing.T) {
+ 			phases: schedulePhase(&inLimit, &half),
+ 			err:    ErrScheduleBatchSize.Error(),
+ 		},
+-		"error, two phases": {
++		"ok, two phases (liubiao 0003)": {
+ 			phases: append(schedulePhase(&inLimit, &half), schedulePhase(&tooFar, nil)...),
+-			err:    ErrScheduleMultiplePhases.Error(),
+ 		},
+ 	}
+ 	for name, tc := range testCases {
+diff --git a/backend/services/deployments/store/datastore.go b/backend/services/deployments/store/datastore.go
+index 2b85a7f2..35c3a2c2 100644
+--- a/backend/services/deployments/store/datastore.go
++++ b/backend/services/deployments/store/datastore.go
+@@ -179,6 +179,8 @@ type DataStore interface {
+ 	ExistByArtifactId(ctx context.Context, id string) (bool, error)
+ 	SetDeploymentDeviceCount(ctx context.Context, deploymentID string, count int) error
+ 	IncrementDeploymentDeviceCount(ctx context.Context, deploymentID string, increment int) error
++	// liubiao: 分阶段发布时占用一个设备名额，见 store/mongo/phases_liubiao.go
++	ReserveDeploymentDeviceSlot(ctx context.Context, deploymentID string, limit int) (bool, error)
+ 	IncrementDeploymentTotalSize(ctx context.Context, deploymentID string, increment int64) error
+ 	DeviceCountByDeployment(ctx context.Context, id string) (int, error)
+ 	UpdateDeploymentsWithArtifactName(
+diff --git a/backend/services/deployments/store/mocks/DataStore.go b/backend/services/deployments/store/mocks/DataStore.go
+index b908068f..adfb696b 100644
+--- a/backend/services/deployments/store/mocks/DataStore.go
++++ b/backend/services/deployments/store/mocks/DataStore.go
+@@ -1531,6 +1531,35 @@ func (_m *DataStore) ReplaceReleaseTags(ctx context.Context, releaseName string,
+ 	return r0
+ }
+ 
++// ReserveDeploymentDeviceSlot provides a mock function with given fields: ctx, deploymentID, limit
++// liubiao: 手工添加，与 mockery 生成的格式一致
++func (_m *DataStore) ReserveDeploymentDeviceSlot(ctx context.Context, deploymentID string, limit int) (bool, error) {
++	ret := _m.Called(ctx, deploymentID, limit)
++
++	if len(ret) == 0 {
++		panic("no return value specified for ReserveDeploymentDeviceSlot")
++	}
++
++	var r0 bool
++	var r1 error
++	if rf, ok := ret.Get(0).(func(context.Context, string, int) (bool, error)); ok {
++		return rf(ctx, deploymentID, limit)
++	}
++	if rf, ok := ret.Get(0).(func(context.Context, string, int) bool); ok {
++		r0 = rf(ctx, deploymentID, limit)
++	} else {
++		r0 = ret.Get(0).(bool)
++	}
++
++	if rf, ok := ret.Get(1).(func(context.Context, string, int) error); ok {
++		r1 = rf(ctx, deploymentID, limit)
++	} else {
++		r1 = ret.Error(1)
++	}
++
++	return r0, r1
++}
++
+ // RetryDeviceDeployment provides a mock function with given fields: ctx, deviceID, deploymentID, currentStatus, attempts
+ // liubiao: 手工添加，与 mockery 生成的格式一致
+ func (_m *DataStore) RetryDeviceDeployment(ctx context.Context, deviceID string, deploymentID string, currentStatus model.DeviceDeploymentStatus, attempts int) (model.DeviceDeploymentStatus, error) {
+diff --git a/backend/services/deployments/store/mongo/phases_liubiao.go b/backend/services/deployments/store/mongo/phases_liubiao.go
+new file mode 100644
+index 00000000..e9e36d21
+--- /dev/null
++++ b/backend/services/deployments/store/mongo/phases_liubiao.go
+@@ -0,0 +1,51 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package mongo
++
++import (
++	"context"
++
++	"go.mongodb.org/mongo-driver/bson"
++
++	mstore "github.com/mendersoftware/mender-server/pkg/store"
++)
++
++// ReserveDeploymentDeviceSlot liubiao：分阶段发布时为一台设备占用名额。
++// 只有 device_count < limit 时才把 device_count 加 1 并返回 true；并发请求下
++// 由 MongoDB 单文档原子更新保证不会超过 limit。
++func (db *DataStoreMongo) ReserveDeploymentDeviceSlot(
++	ctx context.Context,
++	deploymentID string,
++	limit int,
++) (bool, error) {
++	if len(deploymentID) == 0 {
++		return false, ErrStorageInvalidID
++	}
++	database := db.client.Database(mstore.DbFromContext(ctx, DatabaseName))
++	collection := database.Collection(CollectionDeployments)
++
++	filter := bson.M{
++		"_id":                           deploymentID,
++		StorageKeyDeploymentDeviceCount: bson.M{"$lt": limit},
++	}
++	update := bson.M{
++		"$inc": bson.M{StorageKeyDeploymentDeviceCount: 1},
++	}
++	res, err := collection.UpdateOne(ctx, filter, update)
++	if err != nil {
++		return false, err
++	}
++	return res.ModifiedCount == 1, nil
++}
+diff --git a/backend/services/deployments/store/mongo/phases_liubiao_test.go b/backend/services/deployments/store/mongo/phases_liubiao_test.go
+new file mode 100644
+index 00000000..8529b46d
+--- /dev/null
++++ b/backend/services/deployments/store/mongo/phases_liubiao_test.go
+@@ -0,0 +1,141 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package mongo
++
++import (
++	"context"
++	"sort"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/stretchr/testify/assert"
++
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++)
++
++// liubiao：并发占名额时 device_count 不会超过允许数。
++func TestReserveDeploymentDeviceSlot(t *testing.T) {
++	if testing.Short() {
++		t.Skip("skipping TestReserveDeploymentDeviceSlot in short mode.")
++	}
++	db.Wipe()
++	ctx := context.Background()
++	ds := NewDataStoreMongoWithClient(db.Client())
++
++	d, err := model.NewDeploymentFromConstructor(&model.DeploymentConstructor{
++		Name: "phased", ArtifactName: "app-1.0", Devices: []string{"d1"},
++	})
++	assert.NoError(t, err)
++	d.Id = uuid.NewString()
++	assert.NoError(t, ds.InsertDeployment(ctx, d))
++
++	var granted int32
++	var wg sync.WaitGroup
++	for i := 0; i < 20; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			ok, err := ds.ReserveDeploymentDeviceSlot(ctx, d.Id, 5)
++			assert.NoError(t, err)
++			if ok {
++				atomic.AddInt32(&granted, 1)
++			}
++		}()
++	}
++	wg.Wait()
++	assert.EqualValues(t, 5, granted)
++
++	got, err := ds.FindDeploymentByID(ctx, d.Id)
++	assert.NoError(t, err)
++	if assert.NotNil(t, got.DeviceCount) {
++		assert.Equal(t, 5, *got.DeviceCount)
++	}
++
++	// 下一个阶段开始后允许数变大，可以继续占
++	ok, err := ds.ReserveDeploymentDeviceSlot(ctx, d.Id, 6)
++	assert.NoError(t, err)
++	assert.True(t, ok)
++	ok, err = ds.ReserveDeploymentDeviceSlot(ctx, d.Id, 6)
++	assert.NoError(t, err)
++	assert.False(t, ok)
++
++	ok, err = ds.ReserveDeploymentDeviceSlot(ctx, uuid.NewString(), 6)
++	assert.NoError(t, err)
++	assert.False(t, ok, "不存在的部署")
++	_, err = ds.ReserveDeploymentDeviceSlot(ctx, "", 6)
++	assert.Equal(t, ErrStorageInvalidID, err)
++}
++
++// liubiao：多阶段部署写入后保留各阶段 id/比例/开始时间（device_count 不入库）；
++// 第一个阶段已开始的多阶段部署属于 pending 而不是 scheduled。
++func TestPhasedDeploymentStorage(t *testing.T) {
++	if testing.Short() {
++		t.Skip("skipping TestPhasedDeploymentStorage in short mode.")
++	}
++	db.Wipe()
++	ctx := context.Background()
++	ds := NewDataStoreMongoWithClient(db.Client())
++
++	future := time.Now().Add(2 * time.Hour)
++	farFuture := time.Now().Add(4 * time.Hour)
++	insert := func(name string, phases []model.DeploymentPhase) *model.Deployment {
++		d, err := model.NewDeploymentFromConstructor(&model.DeploymentConstructor{
++			Name: name, ArtifactName: "app-1.0", Devices: []string{"d1", "d2", "d3", "d4"},
++			Phases: phases, Retries: 2,
++		})
++		assert.NoError(t, err)
++		d.Id = uuid.NewString()
++		d.MaxDevices = 4
++		assert.NoError(t, d.NormalizePhases())
++		assert.NoError(t, ds.InsertDeployment(ctx, d))
++		return d
++	}
++	fifty := 50
++	running := insert("running", []model.DeploymentPhase{
++		{BatchSize: &fifty}, {StartTs: &future},
++	})
++	insert("scheduled", []model.DeploymentPhase{
++		{BatchSize: &fifty, StartTs: &future}, {StartTs: &farFuture},
++	})
++
++	got, err := ds.FindDeploymentByID(ctx, running.Id)
++	assert.NoError(t, err)
++	if assert.Len(t, got.Phases, 2) {
++		assert.Equal(t, running.Phases[0].Id, got.Phases[0].Id)
++		assert.Equal(t, 50, *got.Phases[1].BatchSize)
++		assert.WithinDuration(t, *running.Created, *got.Phases[0].StartTs, time.Millisecond)
++		assert.WithinDuration(t, future, *got.Phases[1].StartTs, time.Millisecond)
++		assert.Nil(t, got.Phases[1].DeviceCount)
++	}
++	assert.Equal(t, 2, got.Retries)
++	assert.Equal(t, 2, got.AllowedDeviceCount(time.Now()))
++	assert.Equal(t, 4, got.AllowedDeviceCount(future.Add(time.Second)))
++
++	names := func(status model.StatusQuery) []string {
++		list, _, err := ds.FindDeployments(ctx, model.Query{Status: status})
++		assert.NoError(t, err)
++		out := []string{}
++		for _, d := range list {
++			out = append(out, d.Name)
++		}
++		sort.Strings(out)
++		return out
++	}
++	assert.Equal(t, []string{"scheduled"}, names(model.StatusQueryScheduled))
++	assert.Equal(t, []string{"running"}, names(model.StatusQueryPending))
++}

@@ -1,0 +1,729 @@
+diff --git a/backend/services/deployments/api/http/limit_liubiao_test.go b/backend/services/deployments/api/http/limit_liubiao_test.go
+new file mode 100644
+index 00000000..37682f49
+--- /dev/null
++++ b/backend/services/deployments/api/http/limit_liubiao_test.go
+@@ -0,0 +1,86 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package http
++
++import (
++	"context"
++	"net/http"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++
++	rtest "github.com/mendersoftware/mender-server/pkg/testing/rest"
++
++	mapp "github.com/mendersoftware/mender-server/services/deployments/app/mocks"
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++	"github.com/mendersoftware/mender-server/services/deployments/utils/restutil"
++	"github.com/mendersoftware/mender-server/services/deployments/utils/restutil/view"
++)
++
++// liubiao：创建部署（设备列表、全部设备、按分组）接受企业版同名字段 max_devices。
++func TestPostDeploymentDeviceLimit(t *testing.T) {
++	t.Parallel()
++	testCases := []struct {
++		Name  string
++		Path  string
++		Body  map[string]interface{}
++		Code  int
++		Limit int
++	}{
++		{Name: "ok, devices", Path: ApiUrlManagementDeployments, Code: http.StatusCreated, Limit: 2,
++			Body: map[string]interface{}{"devices": []string{"d1", "d2", "d3"}, "max_devices": 2}},
++		{Name: "ok, all devices", Path: ApiUrlManagementDeployments, Code: http.StatusCreated, Limit: 5,
++			Body: map[string]interface{}{"all_devices": true, "max_devices": 5}},
++		{Name: "ok, group", Path: "/deployments/group/robots", Code: http.StatusCreated, Limit: 3,
++			Body: map[string]interface{}{"max_devices": 3}},
++		{Name: "ok, zero means no limit", Path: ApiUrlManagementDeployments, Code: http.StatusCreated,
++			Body: map[string]interface{}{"devices": []string{"d1"}, "max_devices": 0}},
++		{Name: "error, negative", Path: ApiUrlManagementDeployments, Code: http.StatusBadRequest,
++			Body: map[string]interface{}{"devices": []string{"d1"}, "max_devices": -1}},
++	}
++	for _, tc := range testCases {
++		tc := tc
++		t.Run(tc.Name, func(t *testing.T) {
++			t.Parallel()
++			tc.Body["name"] = "dev"
++			tc.Body["artifact_name"] = "app-1.0"
++			app := &mapp.App{}
++			app.On("CreateDeployment",
++				mock.MatchedBy(func(ctx context.Context) bool { return true }),
++				mock.MatchedBy(func(c *model.DeploymentConstructor) bool {
++					return c.DeviceLimit == tc.Limit
++				}),
++			).Return("foo", nil)
++			d := NewDeploymentsApiHandlers(nil, new(view.RESTView), app, NewConfig())
++			router := setUpTestRouter()
++			router.POST(ApiUrlManagementDeployments, d.PostDeployment)
++			router.POST("/deployments/group/:name", d.DeployToGroup)
++			req := rtest.MakeTestRequest(&rtest.TestRequest{
++				Method: "POST",
++				Path:   "http://localhost" + tc.Path,
++				Body:   tc.Body,
++			})
++			recorded := restutil.RunRequest(t, router, req)
++			assert.Equal(t, tc.Code, recorded.Recorder.Code)
++			if tc.Code == http.StatusCreated {
++				app.AssertExpectations(t)
++			} else {
++				assert.Contains(t, recorded.Recorder.Body.String(), "max_devices")
++				app.AssertNotCalled(t, "CreateDeployment", mock.Anything, mock.Anything)
++			}
++		})
++	}
++}
+diff --git a/backend/services/deployments/app/app.go b/backend/services/deployments/app/app.go
+index b32b92c1..5ee26727 100644
+--- a/backend/services/deployments/app/app.go
++++ b/backend/services/deployments/app/app.go
+@@ -1229,6 +1229,8 @@ func (d *Deployments) CreateDeployment(ctx context.Context,
+ 	deployment.Artifacts = getArtifactIDs(artifacts)
+ 	deployment.DeviceList = constructor.Devices
+ 	deployment.MaxDevices = len(constructor.Devices)
++	// liubiao: 指定 max_devices 时把生效上限降到该值（见 model/deployment_limit.go）
++	deployment.ApplyDeviceLimit()
+ 	deployment.Stats[model.DeviceDeploymentStatusPendingStr] = deployment.MaxDevices
+ 	deployment.Type = model.DeploymentTypeSoftware
+ 	deployment.Filter = getDeploymentFilter(constructor)
+@@ -1458,10 +1460,17 @@ func (d *Deployments) getNewDeploymentForDevice(ctx context.Context,
+ 				lastDeployment = deploy.Created
+ 				continue
+ 			}
+-			// liubiao: 分阶段发布按已开始阶段的名额先到先得；名额用完时返回“暂无更新”，
+-			// 同样不跳过它去取更新的部署（见 phases_liubiao.go）
+-			if deploy.IsPhased() {
+-				return d.getPhasedDeploymentForDevice(ctx, deviceID, deploy, time.Now())
++			// liubiao: 分阶段发布、限制最大设备数时按名额先到先得（见 phases_liubiao.go）：
++			// 部署已分满则跳过它继续找更新的部署；只是当前阶段满了则返回“暂无更新”，
++			// 同样不跳过它去取更新的部署
++			if deploy.IsPhased() || deploy.IsLimited() {
++				deployment, deviceDeployment, full, err := d.getSlottedDeploymentForDevice(
++					ctx, deviceID, deploy, time.Now())
++				if full {
++					lastDeployment = deploy.Created
++					continue
++				}
++				return deployment, deviceDeployment, err
+ 			}
+ 			deviceDeployment, err := d.createDeviceDeploymentWithStatus(ctx,
+ 				deviceID, deploy, model.DeviceDeploymentStatusPending)
+diff --git a/backend/services/deployments/app/limit_liubiao_test.go b/backend/services/deployments/app/limit_liubiao_test.go
+new file mode 100644
+index 00000000..af31e9df
+--- /dev/null
++++ b/backend/services/deployments/app/limit_liubiao_test.go
+@@ -0,0 +1,242 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package app
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++
++	"github.com/mendersoftware/mender-server/pkg/identity"
++
++	inventory_mocks "github.com/mendersoftware/mender-server/services/deployments/client/inventory/mocks"
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++	"github.com/mendersoftware/mender-server/services/deployments/store/mocks"
++	"github.com/mendersoftware/mender-server/services/deployments/store/mongo"
++)
++
++// liubiao：限制最大设备数时先到先得；部署分满后其余设备跳过它（继续找更新的部署），
++// 只是当前阶段满、总名额未满时返回“暂无更新”并排队。
++func TestGetNewDeploymentForDeviceLimited(t *testing.T) {
++	t.Parallel()
++	now := time.Now()
++	created := now.Add(-3 * time.Hour)
++	newerCreated := now.Add(-time.Hour)
++	started := now.Add(-2 * time.Hour)
++	later := now.Add(time.Hour)
++	half := 50
++
++	testCases := map[string]struct {
++		deviceCount  int
++		phases       []model.DeploymentPhase
++		reserveLimit int  // 期望的允许数；0 表示不应尝试占名额
++		reserved     bool // ReserveDeploymentDeviceSlot 的结果
++		skipToNewer  bool // 应跳过它，拿到更新的部署 newer
++		assigned     bool // 拿到受限部署
++	}{
++		"limited, room left: assign": {
++			deviceCount: 1, reserveLimit: 4, reserved: true, assigned: true,
++		},
++		"limited, full: skip to newer deployment": {
++			deviceCount: 4, skipToNewer: true,
++		},
++		"limited, last slot taken concurrently: skip to newer deployment": {
++			deviceCount: 3, reserveLimit: 4, reserved: false, skipToNewer: true,
++		},
++		"limited + phased, phase 1 full, total not full: hold": {
++			deviceCount: 2,
++			phases:      []model.DeploymentPhase{{BatchSize: &half, StartTs: &created}, {StartTs: &later}},
++		},
++		"limited + phased, phase 1 has room: assign": {
++			deviceCount:  1,
++			phases:       []model.DeploymentPhase{{BatchSize: &half, StartTs: &created}, {StartTs: &later}},
++			reserveLimit: 2, reserved: true, assigned: true,
++		},
++		"limited + phased, all phases started, full: skip to newer deployment": {
++			deviceCount: 4,
++			phases:      []model.DeploymentPhase{{BatchSize: &half, StartTs: &created}, {StartTs: &started}},
++			skipToNewer: true,
++		},
++		"limited + phased, all phases started, slot race: skip to newer deployment": {
++			deviceCount:  3,
++			phases:       []model.DeploymentPhase{{BatchSize: &half, StartTs: &created}, {StartTs: &started}},
++			reserveLimit: 4, reserved: false, skipToNewer: true,
++		},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			ctx := context.Background()
++			deploy := &model.Deployment{
++				DeploymentConstructor: &model.DeploymentConstructor{
++					Name: "limited", ArtifactName: "bar", DeviceLimit: 4, Phases: tc.phases,
++				},
++				Id:          "dep",
++				Created:     &created,
++				DeviceCount: intPtr(tc.deviceCount),
++				MaxDevices:  4, // 10 台目标设备，上限 4
++				Status:      model.DeploymentStatusInProgress,
++				Stats:       model.NewDeviceDeploymentStats(),
++			}
++			newer := &model.Deployment{
++				DeploymentConstructor: &model.DeploymentConstructor{Name: "newer", ArtifactName: "baz"},
++				Id:                    "newer",
++				Created:               &newerCreated,
++				DeviceCount:           intPtr(0),
++				MaxDevices:            1,
++				Status:                model.DeploymentStatusPending,
++				Stats:                 model.NewDeviceDeploymentStats(),
++			}
++
++			db := &mocks.DataStore{}
++			db.On("FindLatestInactiveDeviceDeployment", ctx, "dev").Return(nil, nil)
++			db.On("FindNewerActiveDeployment", ctx, &time.Time{}, "dev").Return(deploy, nil).Once()
++			if tc.reserveLimit > 0 {
++				db.On("ReserveDeploymentDeviceSlot", ctx, "dep", tc.reserveLimit).
++					Return(tc.reserved, nil).Once()
++			}
++			if tc.assigned {
++				db.On("GetDeviceDeployment", ctx, "dep", "dev", true).
++					Return(nil, mongo.ErrStorageNotFound).Once()
++				db.On("InsertDeviceDeployment", ctx,
++					mock.AnythingOfType("*model.DeviceDeployment"), false).Return(nil).Once()
++			}
++			if tc.skipToNewer {
++				db.On("FindNewerActiveDeployment", ctx, &created, "dev").Return(newer, nil).Once()
++				db.On("GetDeviceDeployment", ctx, "newer", "dev", true).
++					Return(nil, mongo.ErrStorageNotFound).Once()
++				db.On("InsertDeviceDeployment", ctx,
++					mock.AnythingOfType("*model.DeviceDeployment"), true).Return(nil).Once()
++			}
++
++			ds := NewDeployments(db, nil, 0, false)
++			deployment, dd, err := ds.getNewDeploymentForDevice(ctx, "dev")
++			assert.NoError(t, err)
++			switch {
++			case tc.assigned:
++				assert.Equal(t, deploy, deployment)
++				assert.NotNil(t, dd)
++			case tc.skipToNewer:
++				assert.Equal(t, newer, deployment)
++				assert.NotNil(t, dd)
++			default:
++				assert.Nil(t, deployment)
++				assert.Nil(t, dd)
++				db.AssertNumberOfCalls(t, "FindNewerActiveDeployment", 1)
++			}
++			if tc.reserveLimit == 0 {
++				db.AssertNotCalled(t, "ReserveDeploymentDeviceSlot",
++					mock.Anything, mock.Anything, mock.Anything)
++			}
++			db.AssertExpectations(t)
++		})
++	}
++}
++
++// liubiao：max_devices 对设备列表、分组、全部设备的部署都生效；分阶段名额按生效上限计算。
++func TestCreateDeploymentDeviceLimit(t *testing.T) {
++	t.Parallel()
++	later := time.Now().Add(2 * time.Hour)
++	half := 50
++	devices := []string{"d1", "d2", "d3", "d4", "d5"}
++
++	testCases := map[string]struct {
++		constructor *model.DeploymentConstructor
++		search      bool // 分组 / 全部设备：从 inventory 取到 5 台
++		max         int
++		quotas      []int
++		err         error
++	}{
++		"devices, limit 3": {
++			constructor: &model.DeploymentConstructor{Devices: devices, DeviceLimit: 3},
++			max:         3,
++		},
++		"devices, limit above targets": {
++			constructor: &model.DeploymentConstructor{Devices: devices, DeviceLimit: 10},
++			max:         5,
++		},
++		"devices, no limit": {
++			constructor: &model.DeploymentConstructor{Devices: devices},
++			max:         5,
++		},
++		"group, limit 2": {
++			constructor: &model.DeploymentConstructor{Group: "robots", DeviceLimit: 2},
++			search:      true, max: 2,
++		},
++		"all devices, limit 4": {
++			constructor: &model.DeploymentConstructor{AllDevices: true, DeviceLimit: 4},
++			search:      true, max: 4,
++		},
++		"devices, limit 3 with phases 50%/rest": {
++			constructor: &model.DeploymentConstructor{
++				Devices: devices, DeviceLimit: 3,
++				Phases: []model.DeploymentPhase{{BatchSize: &half}, {StartTs: &later}},
++			},
++			max: 3, quotas: []int{1, 2},
++		},
++		"devices, limit 1 with phases: a phase gets no device": {
++			constructor: &model.DeploymentConstructor{
++				Devices: devices, DeviceLimit: 1,
++				Phases: []model.DeploymentPhase{{BatchSize: &half}, {StartTs: &later}},
++			},
++			err: model.ErrPhaseNoDevices,
++		},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			ctx := identity.WithContext(context.Background(), &identity.Identity{Tenant: ""})
++			tc.constructor.Name = "foo"
++			tc.constructor.ArtifactName = "bar"
++
++			db := &mocks.DataStore{}
++			db.On("ImagesByName", ctx, "bar").Return([]*model.Image{
++				model.NewImage("f826484e-1157-4109-af21-304e6d711560", &model.ImageMeta{},
++					&model.ArtifactMeta{Name: "bar", DeviceTypesCompatible: []string{"x86"}}, 10),
++			}, nil)
++			if tc.err == nil {
++				db.On("InsertDeployment", ctx, mock.MatchedBy(func(d *model.Deployment) bool {
++					ok := d.MaxDevices == tc.max &&
++						d.Stats[model.DeviceDeploymentStatusPendingStr] == tc.max &&
++						len(d.DeviceList) == 5
++					if tc.quotas != nil {
++						ok = ok && assert.ObjectsAreEqual(tc.quotas, d.PhaseQuotas())
++					}
++					return ok
++				})).Return(nil).Once()
++			}
++			ds := NewDeployments(db, nil, 0, false)
++			if tc.search {
++				inv := &inventory_mocks.Client{}
++				inv.On("Search", ctx, "", mock.AnythingOfType("model.SearchParams")).Return(
++					[]model.InvDevice{{ID: "d1"}, {ID: "d2"}, {ID: "d3"}, {ID: "d4"}, {ID: "d5"}}, 5, nil)
++				ds.SetInventoryClient(inv)
++			}
++			_, err := ds.CreateDeployment(ctx, tc.constructor)
++			if tc.err != nil {
++				assert.ErrorIs(t, err, tc.err)
++				db.AssertNotCalled(t, "InsertDeployment", mock.Anything, mock.Anything)
++			} else {
++				assert.NoError(t, err)
++			}
++			db.AssertExpectations(t)
++		})
++	}
++}
+diff --git a/backend/services/deployments/app/phases_liubiao.go b/backend/services/deployments/app/phases_liubiao.go
+index 7d7ed466..4dd3d988 100644
+--- a/backend/services/deployments/app/phases_liubiao.go
++++ b/backend/services/deployments/app/phases_liubiao.go
+@@ -25,42 +25,46 @@ import (
+ 	"github.com/mendersoftware/mender-server/services/deployments/model"
+ )
+ 
+-// getPhasedDeploymentForDevice liubiao：多阶段发布时给设备分配部署。
++// getSlottedDeploymentForDevice liubiao：多阶段发布或限制最大设备数时给设备分配部署。
+ //
+-// 已开始的各阶段名额之和是当前允许的设备数（model.Deployment.AllowedDeviceCount），
+-// 设备先到先得：先在 device_count 上原子地占一个名额（device_count < 允许数时加 1），
+-// 占到才创建设备部署；名额用完就返回“暂无更新”，并且不跳过这个部署去取更新的部署，
+-// 理由与计划部署相同（跳过后设备装完新部署就再也找不到它）。
++// 当前允许的设备数（model.Deployment.SlotLimit）：多阶段时是已开始各阶段的名额之和，
++// 否则是生效的最大设备数。设备先到先得：先在 device_count 上原子地占一个名额
++// （device_count < 允许数时加 1），占到才创建设备部署。
++//
++// 没占到时：允许数已等于部署的总名额（MaxDevices），说明部署已分满，返回 full=true，
++// 调用方跳过它继续找更新的部署（与上游达到 MaxDevices 的处理一致）；否则只是后续阶段
++// 还没开始，返回“暂无更新”，并且不跳过这个部署去取更新的部署，理由与计划部署相同
++// （跳过后设备装完新部署就再也找不到它）。
+ // 正在重试的设备沿用原来的设备部署，不经过这里，不占新名额。
+-func (d *Deployments) getPhasedDeploymentForDevice(
++func (d *Deployments) getSlottedDeploymentForDevice(
+ 	ctx context.Context,
+ 	deviceID string,
+ 	deploy *model.Deployment,
+ 	now time.Time,
+-) (*model.Deployment, *model.DeviceDeployment, error) {
++) (deployment *model.Deployment, deviceDeployment *model.DeviceDeployment, full bool, err error) {
+ 	if err := d.setDeploymentDeviceCountIfUnset(ctx, deploy); err != nil {
+-		return nil, nil, err
++		return nil, nil, false, err
+ 	}
+-	allowed := deploy.AllowedDeviceCount(now)
+-	if *deploy.DeviceCount >= allowed {
+-		return nil, nil, nil
++	limit := deploy.SlotLimit(now)
++	if *deploy.DeviceCount >= limit {
++		return nil, nil, limit >= deploy.MaxDevices, nil
+ 	}
+-	reserved, err := d.db.ReserveDeploymentDeviceSlot(ctx, deploy.Id, allowed)
++	reserved, err := d.db.ReserveDeploymentDeviceSlot(ctx, deploy.Id, limit)
+ 	if err != nil {
+-		return nil, nil, errors.Wrap(err, "failed to reserve a device slot in the current phase")
++		return nil, nil, false, errors.Wrap(err, "failed to reserve a device slot")
+ 	}
+ 	if !reserved {
+-		return nil, nil, nil
++		return nil, nil, limit >= deploy.MaxDevices, nil
+ 	}
+-	deviceDeployment, err := d.createDeviceDeployment(ctx,
++	deviceDeployment, err = d.createDeviceDeployment(ctx,
+ 		deviceID, deploy, model.DeviceDeploymentStatusPending, true)
+ 	if err != nil {
+-		return nil, nil, err
++		return nil, nil, false, err
+ 	}
+-	return deploy, deviceDeployment, nil
++	return deploy, deviceDeployment, false, nil
+ }
+ 
+-// releaseDeploymentDeviceSlot liubiao：退还 getPhasedDeploymentForDevice 占用但没用上的名额。
++// releaseDeploymentDeviceSlot liubiao：退还 getSlottedDeploymentForDevice 占用但没用上的名额。
+ func (d *Deployments) releaseDeploymentDeviceSlot(ctx context.Context, deploymentID string) {
+ 	if err := d.db.IncrementDeploymentDeviceCount(ctx, deploymentID, -1); err != nil {
+ 		log.FromContext(ctx).Errorf("liubiao: failed to release device slot of deployment %s: %s",
+diff --git a/backend/services/deployments/model/deployment.go b/backend/services/deployments/model/deployment.go
+index e06d4a63..ca216921 100644
+--- a/backend/services/deployments/model/deployment.go
++++ b/backend/services/deployments/model/deployment.go
+@@ -96,6 +96,10 @@ type DeploymentConstructor struct {
+ 
+ 	// liubiao: 每台设备失败后最多重试的次数（总尝试次数 = Retries+1），见 deployment_retries.go
+ 	Retries int `json:"retries,omitempty" bson:"retries,omitempty"`
++
++	// liubiao: 最多多少台设备领取本部署（企业版 max_devices），0 表示不限制，见 deployment_limit.go。
++	// 接口输出的 max_devices 是 Deployment.MaxDevices（生效的上限），这里保存请求值。
++	DeviceLimit int `json:"max_devices,omitempty" bson:"max_devices,omitempty"`
+ }
+ 
+ // Validate checks structure according to valid tags
+@@ -106,6 +110,7 @@ func (c DeploymentConstructor) Validate() error {
+ 		validation.Field(&c.ArtifactName, validation.Required, lengthIn1To4096),
+ 		validation.Field(&c.Devices, validation.Each(validation.Required)),
+ 		validation.Field(&c.Retries, validation.Min(0), validation.Max(MaxRetries)), // liubiao
++		validation.Field(&c.DeviceLimit, validation.Min(0)),                         // liubiao
+ 	)
+ }
+ 
+diff --git a/backend/services/deployments/model/deployment_limit.go b/backend/services/deployments/model/deployment_limit.go
+new file mode 100644
+index 00000000..12f348ca
+--- /dev/null
++++ b/backend/services/deployments/model/deployment_limit.go
+@@ -0,0 +1,46 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++// liubiao：限制部署的最大设备数（企业版 max_devices）。
++//
++// 开源版本来就按 MaxDevices 结束部署（达到该数量的设备有结果即结束），设备领取部署时
++// 达到 MaxDevices 也会跳过它；只是创建时 MaxDevices 固定为目标设备总数。这里允许创建
++// 时指定更小的上限：先来检查更新的设备领取，领满后其余设备跳过本部署（不排队）。
++// 分阶段发布的各阶段名额按生效上限计算。
++
++package model
++
++import "time"
++
++// IsLimited 判断创建部署时是否指定了最大设备数。
++func (d *Deployment) IsLimited() bool {
++	return d != nil && d.DeploymentConstructor != nil && d.DeviceLimit > 0
++}
++
++// ApplyDeviceLimit 在创建部署、MaxDevices 已设为目标设备总数之后调用：
++// 指定的上限小于目标设备总数时，把 MaxDevices 降到该上限；否则不变。
++func (d *Deployment) ApplyDeviceLimit() {
++	if d.IsLimited() && d.DeviceLimit < d.MaxDevices {
++		d.MaxDevices = d.DeviceLimit
++	}
++}
++
++// SlotLimit 返回 now 时刻允许领取部署的设备总数：多阶段时是已开始各阶段的名额之和，
++// 否则是生效的最大设备数（MaxDevices）。
++func (d *Deployment) SlotLimit(now time.Time) int {
++	if d.IsPhased() {
++		return d.AllowedDeviceCount(now)
++	}
++	return d.MaxDevices
++}
+diff --git a/backend/services/deployments/model/deployment_limit_test.go b/backend/services/deployments/model/deployment_limit_test.go
+new file mode 100644
+index 00000000..a3d6efde
+--- /dev/null
++++ b/backend/services/deployments/model/deployment_limit_test.go
+@@ -0,0 +1,138 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package model
++
++import (
++	"encoding/json"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestValidateDeviceLimit(t *testing.T) {
++	t.Parallel()
++	testCases := map[string]struct {
++		limit int
++		isErr bool
++	}{
++		"ok, no limit":    {limit: 0},
++		"ok, one device":  {limit: 1},
++		"ok, large":       {limit: 100000},
++		"error, negative": {limit: -1, isErr: true},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			c := DeploymentConstructor{
++				Name: "foo", ArtifactName: "bar", Devices: []string{"d1"}, DeviceLimit: tc.limit,
++			}
++			err := c.ValidateNew()
++			if tc.isErr {
++				if assert.Error(t, err) {
++					assert.Contains(t, err.Error(), "max_devices")
++				}
++			} else {
++				assert.NoError(t, err)
++			}
++		})
++	}
++}
++
++// 生效上限 = min(max_devices, 目标设备总数)；0 表示不限制。
++func TestApplyDeviceLimit(t *testing.T) {
++	t.Parallel()
++	testCases := map[string]struct {
++		targets int
++		limit   int
++		max     int
++		limited bool
++	}{
++		"no limit":             {targets: 10, limit: 0, max: 10},
++		"limit below targets":  {targets: 10, limit: 3, max: 3, limited: true},
++		"limit equals targets": {targets: 10, limit: 10, max: 10, limited: true},
++		"limit above targets":  {targets: 4, limit: 10, max: 4, limited: true},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			d := &Deployment{
++				DeploymentConstructor: &DeploymentConstructor{DeviceLimit: tc.limit},
++				MaxDevices:            tc.targets,
++			}
++			d.ApplyDeviceLimit()
++			assert.Equal(t, tc.max, d.MaxDevices)
++			assert.Equal(t, tc.limited, d.IsLimited())
++		})
++	}
++	assert.False(t, (&Deployment{}).IsLimited())
++}
++
++// 多阶段时允许数是已开始阶段名额之和（按生效上限计算），否则是生效上限。
++func TestSlotLimit(t *testing.T) {
++	t.Parallel()
++	now := time.Now()
++	later := now.Add(time.Hour)
++	half := 50
++
++	limited := &Deployment{
++		DeploymentConstructor: &DeploymentConstructor{DeviceLimit: 3},
++		MaxDevices:            10,
++	}
++	limited.ApplyDeviceLimit()
++	assert.Equal(t, 3, limited.SlotLimit(now))
++
++	phased := &Deployment{
++		DeploymentConstructor: &DeploymentConstructor{
++			DeviceLimit: 4,
++			Phases:      []DeploymentPhase{{BatchSize: &half}, {StartTs: &later}},
++		},
++		MaxDevices: 10,
++	}
++	phased.ApplyDeviceLimit()
++	assert.Equal(t, []int{2, 2}, phased.PhaseQuotas())
++	assert.Equal(t, 2, phased.SlotLimit(now))
++	assert.Equal(t, 4, phased.SlotLimit(later.Add(time.Second)))
++}
++
++// 请求的 max_devices 存在 DeviceLimit；接口输出的 max_devices 是生效上限。
++func TestDeviceLimitJSON(t *testing.T) {
++	t.Parallel()
++	var c DeploymentConstructor
++	assert.NoError(t, json.Unmarshal(
++		[]byte(`{"name":"dev","artifact_name":"app","group":"g","max_devices":20}`), &c))
++	assert.Equal(t, 20, c.DeviceLimit)
++
++	d, err := NewDeploymentFromConstructor(&DeploymentConstructor{
++		Name: "foo", ArtifactName: "bar", DeviceLimit: 20,
++	})
++	assert.NoError(t, err)
++	d.MaxDevices = 8
++	d.ApplyDeviceLimit()
++	raw, err := json.Marshal(d)
++	assert.NoError(t, err)
++	var out map[string]interface{}
++	assert.NoError(t, json.Unmarshal(raw, &out))
++	assert.EqualValues(t, 8, out["max_devices"])
++
++	d.MaxDevices = 30
++	d.ApplyDeviceLimit()
++	raw, _ = json.Marshal(d)
++	out = nil
++	assert.NoError(t, json.Unmarshal(raw, &out))
++	assert.EqualValues(t, 20, out["max_devices"])
++}
+diff --git a/backend/services/deployments/store/mongo/limit_liubiao_test.go b/backend/services/deployments/store/mongo/limit_liubiao_test.go
+new file mode 100644
+index 00000000..085c11b9
+--- /dev/null
++++ b/backend/services/deployments/store/mongo/limit_liubiao_test.go
+@@ -0,0 +1,60 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package mongo
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/stretchr/testify/assert"
++
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++)
++
++// liubiao：max_devices 请求值保存在 deploymentconstructor.max_devices，生效上限在顶层
++// max_devices；设备取部署用的 FindNewerActiveDeployment（带投影）也能读回请求值。
++func TestDeviceLimitStorage(t *testing.T) {
++	if testing.Short() {
++		t.Skip("skipping TestDeviceLimitStorage in short mode.")
++	}
++	db.Wipe()
++	ctx := context.Background()
++	ds := NewDataStoreMongoWithClient(db.Client())
++
++	d, err := model.NewDeploymentFromConstructor(&model.DeploymentConstructor{
++		Name: "limited", ArtifactName: "app-1.0", DeviceLimit: 3,
++	})
++	assert.NoError(t, err)
++	d.Id = uuid.NewString()
++	d.DeviceList = []string{"d1", "d2", "d3", "d4", "d5"}
++	d.MaxDevices = len(d.DeviceList)
++	d.ApplyDeviceLimit()
++	assert.NoError(t, ds.InsertDeployment(ctx, d))
++
++	got, err := ds.FindDeploymentByID(ctx, d.Id)
++	assert.NoError(t, err)
++	assert.Equal(t, 3, got.DeviceLimit)
++	assert.Equal(t, 3, got.MaxDevices)
++
++	newer, err := ds.FindNewerActiveDeployment(ctx, &time.Time{}, "d5")
++	assert.NoError(t, err)
++	if assert.NotNil(t, newer) {
++		assert.True(t, newer.IsLimited())
++		assert.Equal(t, 3, newer.MaxDevices)
++		assert.Equal(t, 3, newer.SlotLimit(time.Now()))
++	}
++}

@@ -40,7 +40,7 @@ test-deployments-mongo:
     - for patch in liubiao/patches/*.patch; do git apply --check "$patch"; git apply "$patch"; echo "已应用补丁：$patch"; done
     - cd backend
     - go test -tags nopkcs11 -count=1 -p 1 -timeout 1200s ./services/deployments/store/mongo/...
-    - go test -tags nopkcs11 -count=1 -v -run 'TestFindDeploymentsScheduledStatus|TestRetryDeviceDeployment|TestReserveDeploymentDeviceSlot|TestPhasedDeploymentStorage' ./services/deployments/store/mongo/ | grep -E '^(--- |ok|FAIL)'
+    - go test -tags nopkcs11 -count=1 -v -run 'TestFindDeploymentsScheduledStatus|TestRetryDeviceDeployment|TestReserveDeploymentDeviceSlot|TestPhasedDeploymentStorage|TestDeviceLimitStorage' ./services/deployments/store/mongo/ | grep -E '^(--- |ok|FAIL)'
 
 include:
   - component: git.skyrisai.com/origin/tech/cicd/gitlab-ci-components/docker-build@0.6.0

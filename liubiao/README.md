@@ -1,6 +1,6 @@
 # mender-deployments-liubiao
 
-自维护的 Mender `deployments` 服务（部署与 OTA 下发），基于上游 [mendersoftware/mender-server](https://github.com/mendersoftware/mender-server) v4.1.4。只做一件事：仿照 Mender 企业版提供**计划部署**（单个开始时间），供自维护前端 [mender-gui-liubiao](https://git.skyrisai.com/yuzus/mender-gui-liubiao) 的“已计划”页和部署向导使用。
+自维护的 Mender `deployments` 服务（部署与 OTA 下发），基于上游 [mendersoftware/mender-server](https://github.com/mendersoftware/mender-server) v4.1.4。仿照 Mender 企业版提供三项部署功能：**计划部署**（定时开始）、**失败重试**（每台设备的尝试次数）、**分阶段发布**（按比例分批），供自维护前端 [mender-gui-liubiao](https://git.skyrisai.com/yuzus/mender-gui-liubiao) 的部署向导、“已计划”页和部署报告使用。
 
 ## 仓库约定
 
@@ -21,25 +21,53 @@
 
 | 补丁 | 内容 |
 |---|---|
-| `0001-deployments-scheduled-deployments.patch` | 计划部署（单阶段定时开始），见下文 |
+| `0001-deployments-scheduled-deployments.patch` | 计划部署（定时开始），见下文 |
+| `0002-deployments-retries.patch` | 失败重试（`retries` / `attempts`），见下文 |
+| `0003-deployments-phased-rollout.patch` | 分阶段发布（多个 `phases`），放开 0001 的单阶段限制，见下文 |
 
-### 计划部署的行为（与企业版一致）
+企业版的这些功能都不是独立组件，而是闭源 `deployments` 镜像整体替换开源同名服务后提供的，逻辑都在“设备取更新”和“设备上报状态”两处，没有定时器。本仓库按同样逻辑打补丁，接口字段与企业版一致，前端企业版代码可直接复用。
 
-企业版的计划部署不是独立组件，而是闭源 `deployments` 镜像整体替换开源同名服务后提供的功能：部署在创建时写入数据库，设备取更新时如果它最早的未完成部署还没到开始时间，就什么都不返回；到点后由设备下一次轮询取走，没有定时器。本补丁按同样逻辑实现：
+### 计划部署（0001）
 
-- **创建**：`POST /api/management/v1/deployments/deployments`（以及按分组创建）接受企业版格式的 `phases`，只允许一个阶段、覆盖全部设备（`batch_size` 不填或 100），开始时间最多在 `DEPLOYMENTS_SCHEDULE_MAX_AHEAD`（默认 `72h`，Go duration 格式）之后，否则返回 400。开始时间早于当前时间等同于立即开始。
+- **创建**：`POST /api/management/v1/deployments/deployments`（以及按分组创建）接受企业版格式的 `phases`，第一个阶段的 `start_ts` 是开始时间，最多在 `DEPLOYMENTS_SCHEDULE_MAX_AHEAD`（默认 `72h`，Go duration 格式）之后，否则返回 400。开始时间早于当前时间等同于立即开始。
 - **下发**：设备取更新时，最早的未完成部署未到开始时间则返回“暂无更新”，不建设备部署记录，**也不跳过它去取更新的部署**。开源版按创建时间往后找部署，跳过的话设备装完新部署后就再也找不到这个计划部署。
 - **列表**：`status=scheduled` 只列未到开始时间、未结束的部署；`status=pending` 排除它们。数据库中计划部署的状态仍是 `pending`，接口输出时显示为 `scheduled`。
 - **取消**：沿用原有中止接口 `PUT .../deployments/{id}/status`（`aborted`）。
-- **不做**：多阶段分批发布、`uniform_phases`、动态分组（这些在企业版也属于专业版/企业版功能）。
 
-**已知影响**：未开始的计划部署会让同一批设备上之后创建的部署排队，直到它开始执行。前端在创建部署时会提醒并提供取消入口；紧急发布要先取消计划部署。上限越短，影响窗口越短。
+### 失败重试（0002）
+
+- **创建**：创建接口（含按分组创建）接受 `retries`：每台设备失败后最多再试几次，`0`～`99`（总尝试次数最多 100，与前端输入框一致），超出返回 400。不填等于 `0`，行为与开源版相同。
+- **记录**：设备部署创建时从部署复制 `retries`，并记 `attempts=1`（当前第几次尝试）。
+- **失败时**：设备上报 `failure`，且 `attempts <= retries` 时，不记失败，而是把这条设备部署恢复成 `pending`、`attempts` 加 1，清掉上次的子状态和设备请求；统计从原状态转回 `pending`，`failure` 不增加，部署状态也不回退（保持“进行中”）。设备下一次轮询拿到**同一个部署**重新安装。次数用完后的那次失败才真正记为 `failure`。
+- **防重复**：恢复后、设备重新取部署前收到的 `failure` 视为上一次尝试的重复上报（如网络重发），直接忽略；恢复操作按“状态 + attempts”原子更新，同一次失败只消耗一次重试。
+- **输出**：部署输出 `retries`；设备列表（`GET .../deployments/{id}/devices/list`）每项输出 `attempts`、`retries`，前端显示为“尝试次数 attempts / retries+1”。上一次尝试的日志保留，第二次失败上传的日志会覆盖它。
+- **不影响**：成功、`already-installed`、`noartifact`、中止都不触发重试；配置部署（deviceconfig）不支持重试。
+
+### 分阶段发布（0003）
+
+- **创建**：`phases` 可以有多个阶段，每段 `batch_size` 是百分比，`start_ts` 是开始时间。校验规则：
+  1. 只有最后一个阶段可以不填 `batch_size`（表示剩余设备）；其余阶段 `1`～`99`，这些阶段之和小于 100，全部阶段之和不超过 100。
+  2. 只有第一个阶段可以不填 `start_ts`（表示立即开始）；后续阶段必须填，且晚于上一个阶段。早于当前时间的开始时间等同于已经开始。
+  3. 第一个阶段最多在 `DEPLOYMENTS_SCHEDULE_MAX_AHEAD` 之后开始；**最后一个阶段最多在第一个阶段开始（不填或已过去时按当前时间）后 `DEPLOYMENTS_SCHEDULE_MAX_AHEAD` 开始**。默认 72 小时时，整个发布最晚在创建后 144 小时进入最后一个阶段。
+  4. 按目标设备数，每个阶段至少分到 1 台设备，否则返回 400（例如 5 台设备时 10% 的阶段分不到设备）。
+- **设备数**：非最后阶段 `floor(设备总数 × batch_size / 100)`，与前端 `getPhaseDeviceCount` 一致；最后一个阶段取**剩余全部设备**，保证部署最终覆盖全部目标设备并能结束。多数情况与前端显示的“向上取整”相同；几个阶段的小数部分加起来超过 1 时（如 10 台设备 15%/15%/剩余），最后阶段会比前端显示多 1 台。
+- **补全**：创建时为每个阶段生成 `id`，最后一个阶段的 `batch_size` 写成剩余比例，第一个阶段没有 `start_ts` 时写成创建时间。
+- **下发**：已开始的各阶段设备数累加成当前允许数，设备轮询时先到先得：先在部署的 `device_count` 上原子地占一个名额（`device_count` 小于允许数才加 1），占到才创建设备部署；名额用完时返回“暂无更新”，**也不跳过它去取更新的部署**（理由同计划部署）。正在重试的设备沿用原来的设备部署，不占新名额。并发轮询不会超出名额。
+- **输出**：部署的 `phases[]` 带 `id`、`batch_size`、`start_ts`、`device_count`；`device_count` 按已分到部署的设备数依次填满各阶段算出，不入库。
+- **状态**：第一个阶段开始前是 `scheduled`；开始后按设备上报的状态为 `pending`（还没有设备开始）或 `inprogress`，阶段之间也保持 `inprogress`；全部目标设备都有结果后 `finished`。中止接口照常可用，未分到部署的设备不会再收到它。
+- **不做**：`uniform_phases`、`max_devices`、动态分组、暂停（`update_control_map`，客户端 mender-update 5.x 已不支持）。
+
+### 已知影响
+
+- 未开始的计划部署，以及分阶段发布中还没轮到的设备，都会让同一批设备上之后创建的部署排队，直到轮到它们并执行完。前端在创建部署时会提醒未开始的计划部署并提供取消入口；紧急发布要先取消（中止）它们。上限越短，影响窗口越短。
+- 重试会让失败设备在同一个部署上反复安装，失败原因不消除时会把 `retries+1` 次尝试都用完；每次尝试都会重新下载制品。
+- 换回上游开源镜像时：多阶段部署会变成立即全量下发，重试不再生效（已在重试中的设备按 `pending` 继续拿到部署）。换回前先确认没有未开始的计划部署和未完成的分阶段部署。
 
 ## 本地验证补丁
 
 ```bash
 sh liubiao/verify.sh
-git apply liubiao/patches/*.patch
+for p in liubiao/patches/*.patch; do git apply "$p"; done
 (cd backend && go test -tags nopkcs11 -short ./services/deployments/...)
 # 存储测试需要 MongoDB：TEST_MONGO_URL=mongodb://<地址>:27017 go test -tags nopkcs11 ./services/deployments/store/mongo/...
 git checkout -- backend && git clean -n backend   # 确认后删除补丁新增的文件
@@ -48,5 +76,5 @@ git checkout -- backend && git clean -n backend   # 确认后删除补丁新增�
 ## 升级上游
 
 1. 先同步 fork `Lenoud/mender-server` 拿到新 tag，再把新 tag 合入本仓库 `main`（保留上游历史，`liubiao/` 不会冲突），新建 `upstream-<tag>` 基线 tag。
-2. `git apply --check` 确认补丁仍能应用；不能应用时按新代码重写补丁并重新跑单测和存储测试，重点核对设备取部署的流程（`getNewDeploymentForDevice`）和按状态查询。
+2. `git apply --check` 确认补丁仍能应用；不能应用时按新代码重写补丁并重新跑单测和存储测试，重点核对设备取部署的流程（`getNewDeploymentForDevice`）、设备状态上报（`updateDeviceDeploymentStatus`）和按状态查询。
 3. 更新 `liubiao/upstream.env`、`liubiao/patches/SHA256SUMS`、Dockerfile 与 CI 中的 Go/Mongo 镜像版本，走 MR 合入后由 CI 构建新镜像。

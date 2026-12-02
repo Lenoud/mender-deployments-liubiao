@@ -1,0 +1,924 @@
+diff --git a/backend/services/deployments/api/http/retries_liubiao_test.go b/backend/services/deployments/api/http/retries_liubiao_test.go
+new file mode 100644
+index 00000000..83d5e529
+--- /dev/null
++++ b/backend/services/deployments/api/http/retries_liubiao_test.go
+@@ -0,0 +1,94 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package http
++
++import (
++	"context"
++	"net/http"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++
++	rtest "github.com/mendersoftware/mender-server/pkg/testing/rest"
++
++	mapp "github.com/mendersoftware/mender-server/services/deployments/app/mocks"
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++	"github.com/mendersoftware/mender-server/services/deployments/utils/restutil"
++	"github.com/mendersoftware/mender-server/services/deployments/utils/restutil/view"
++)
++
++// liubiao：创建部署（含按分组创建）接受 retries，范围 0～MaxRetries。
++func TestPostDeploymentRetries(t *testing.T) {
++	t.Parallel()
++	testCases := []struct {
++		Name    string
++		Path    string
++		Retries interface{}
++		Code    int
++		Want    int
++	}{
++		{Name: "ok, devices", Path: ApiUrlManagementDeployments, Retries: 3,
++			Code: http.StatusCreated, Want: 3},
++		{Name: "ok, group", Path: "/deployments/group/robots", Retries: 2,
++			Code: http.StatusCreated, Want: 2},
++		{Name: "ok, max", Path: ApiUrlManagementDeployments, Retries: model.MaxRetries,
++			Code: http.StatusCreated, Want: model.MaxRetries},
++		{Name: "error, negative", Path: ApiUrlManagementDeployments, Retries: -1,
++			Code: http.StatusBadRequest},
++		{Name: "error, too many", Path: ApiUrlManagementDeployments, Retries: model.MaxRetries + 1,
++			Code: http.StatusBadRequest},
++		{Name: "error, not a number", Path: ApiUrlManagementDeployments, Retries: "3",
++			Code: http.StatusBadRequest},
++	}
++	for _, tc := range testCases {
++		tc := tc
++		t.Run(tc.Name, func(t *testing.T) {
++			t.Parallel()
++			body := map[string]interface{}{
++				"name":          "dev",
++				"artifact_name": "app-1.0",
++				"retries":       tc.Retries,
++			}
++			if tc.Path == ApiUrlManagementDeployments {
++				body["devices"] = []string{"f826484e-1157-4109-af21-304e6d711560"}
++			}
++			app := &mapp.App{}
++			app.On("CreateDeployment",
++				mock.MatchedBy(func(ctx context.Context) bool { return true }),
++				mock.MatchedBy(func(c *model.DeploymentConstructor) bool {
++					return c.Retries == tc.Want
++				}),
++			).Return("foo", nil)
++			d := NewDeploymentsApiHandlers(nil, new(view.RESTView), app, NewConfig())
++			router := setUpTestRouter()
++			router.POST(ApiUrlManagementDeployments, d.PostDeployment)
++			router.POST("/deployments/group/:name", d.DeployToGroup)
++			req := rtest.MakeTestRequest(&rtest.TestRequest{
++				Method: "POST",
++				Path:   "http://localhost" + tc.Path,
++				Body:   body,
++			})
++
++			recorded := restutil.RunRequest(t, router, req)
++			assert.Equal(t, tc.Code, recorded.Recorder.Code)
++			if tc.Code == http.StatusCreated {
++				app.AssertExpectations(t)
++			} else {
++				app.AssertNotCalled(t, "CreateDeployment", mock.Anything, mock.Anything)
++			}
++		})
++	}
++}
+diff --git a/backend/services/deployments/app/app.go b/backend/services/deployments/app/app.go
+index 054e5274..6e5b3c63 100644
+--- a/backend/services/deployments/app/app.go
++++ b/backend/services/deployments/app/app.go
+@@ -1481,6 +1481,11 @@ func (d *Deployments) createDeviceDeploymentWithStatus(
+ 	deviceDeployment.Status = status
+ 	deviceDeployment.Active = status.Active()
+ 	deviceDeployment.Created = deployment.Created
++	// liubiao: 记录重试次数与当前尝试次数（见 retries_liubiao.go）
++	deviceDeployment.Attempts = 1
++	if deployment.DeploymentConstructor != nil {
++		deviceDeployment.Retries = deployment.Retries
++	}
+ 
+ 	if err := d.setDeploymentDeviceCountIfUnset(ctx, deployment); err != nil {
+ 		return nil, err
+@@ -1706,6 +1711,11 @@ func (d *Deployments) updateDeviceDeploymentStatus(
+ 		return ErrDeviceDecommissioned
+ 	}
+ 
++	// liubiao: 失败且还有重试次数时恢复成待下发，不记失败（见 retries_liubiao.go）
++	if handled, err := d.retryDeviceDeploymentOnFailure(ctx, dd, ddState); handled {
++		return err
++	}
++
+ 	// nothing to do
+ 	if ddState.Status == currentStatus {
+ 		return nil
+diff --git a/backend/services/deployments/app/retries_liubiao.go b/backend/services/deployments/app/retries_liubiao.go
+new file mode 100644
+index 00000000..f2fce34d
+--- /dev/null
++++ b/backend/services/deployments/app/retries_liubiao.go
+@@ -0,0 +1,75 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package app
++
++import (
++	"context"
++
++	"github.com/pkg/errors"
++
++	"github.com/mendersoftware/mender-server/pkg/log"
++
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++	"github.com/mendersoftware/mender-server/services/deployments/store/mongo"
++)
++
++// retryDeviceDeploymentOnFailure liubiao：设备上报 failure 且还有重试次数时，
++// 把设备部署恢复成待下发（attempts 加 1、清掉上次请求），统计里从原状态转回 pending，
++// 不计入失败，部署状态也不回退；设备下一次轮询会拿到同一个部署。
++//
++// handled 为 true 表示状态已由这里处理完（调用方直接返回 err），
++// 为 false 表示按原有流程处理（例如次数用完，真正记为失败）。
++func (d *Deployments) retryDeviceDeploymentOnFailure(
++	ctx context.Context,
++	dd *model.DeviceDeployment,
++	ddState model.DeviceDeploymentState,
++) (handled bool, err error) {
++	if ddState.Status != model.DeviceDeploymentStatusFailure {
++		return false, nil
++	}
++	l := log.FromContext(ctx)
++
++	// 已恢复成待下发、设备还没重新取走：这是上一次尝试的重复上报（例如网络重发），忽略。
++	if dd.IsWaitingForRetry() {
++		l.Infof("liubiao: device %s deployment %s is waiting for attempt %d/%d, "+
++			"ignoring repeated failure report of the previous attempt",
++			dd.DeviceId, dd.DeploymentId, dd.CurrentAttempt(), dd.Retries+1)
++		return true, nil
++	}
++	if !dd.ShouldRetry(ddState.Status) {
++		return false, nil
++	}
++
++	old, err := d.db.RetryDeviceDeployment(ctx, dd.DeviceId, dd.DeploymentId,
++		dd.Status, dd.Attempts)
++	if err == mongo.ErrStorageNotFound {
++		// 记录在读取后已被其他请求改变（同一次失败的并发上报、或部署被中止），不再重复处理。
++		l.Infof("liubiao: device %s deployment %s changed concurrently, retry skipped",
++			dd.DeviceId, dd.DeploymentId)
++		return true, nil
++	} else if err != nil {
++		return true, errors.Wrap(err, "failed to reset device deployment for retry")
++	}
++	l.Infof("liubiao: device %s deployment %s failed attempt %d/%d, pending for retry",
++		dd.DeviceId, dd.DeploymentId, dd.CurrentAttempt(), dd.Retries+1)
++
++	if old != model.DeviceDeploymentStatusPending {
++		if _, err := d.db.UpdateStatsInc(ctx, dd.DeploymentId,
++			old, model.DeviceDeploymentStatusPending); err != nil {
++			return true, err
++		}
++	}
++	return true, nil
++}
+diff --git a/backend/services/deployments/app/retries_liubiao_test.go b/backend/services/deployments/app/retries_liubiao_test.go
+new file mode 100644
+index 00000000..8f121aa7
+--- /dev/null
++++ b/backend/services/deployments/app/retries_liubiao_test.go
+@@ -0,0 +1,203 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package app
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/mock"
++
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++	"github.com/mendersoftware/mender-server/services/deployments/store/mocks"
++	"github.com/mendersoftware/mender-server/services/deployments/store/mongo"
++)
++
++// liubiao：设备上报 failure 时，还有重试次数就恢复成待下发、不记失败；
++// 次数用完或没配置重试时按原流程记失败。
++func TestUpdateDeviceDeploymentStatusRetries(t *testing.T) {
++	t.Parallel()
++	const devID = "dev"
++	request := &model.DeploymentNextRequest{}
++
++	testCases := map[string]struct {
++		current  model.DeviceDeploymentStatus
++		attempts int
++		retries  int
++		request  *model.DeploymentNextRequest
++		report   model.DeviceDeploymentStatus
++
++		// RetryDeviceDeployment 的结果；retryCalled=false 表示不应调用
++		retryCalled bool
++		retryOld    model.DeviceDeploymentStatus
++		retryErr    error
++
++		// 是否走原有流程（真正写入上报的状态）
++		recorded bool
++		err      error
++	}{
++		"first failure while installing: retry": {
++			current: model.DeviceDeploymentStatusInstalling, attempts: 1, retries: 2,
++			request: request, report: model.DeviceDeploymentStatusFailure,
++			retryCalled: true, retryOld: model.DeviceDeploymentStatusInstalling,
++		},
++		"failure straight from pending: retry without stats change": {
++			current: model.DeviceDeploymentStatusPending, attempts: 1, retries: 1,
++			request: request, report: model.DeviceDeploymentStatusFailure,
++			retryCalled: true, retryOld: model.DeviceDeploymentStatusPending,
++		},
++		"second failure of 3 attempts: retry": {
++			current: model.DeviceDeploymentStatusRebooting, attempts: 2, retries: 2,
++			request: request, report: model.DeviceDeploymentStatusFailure,
++			retryCalled: true, retryOld: model.DeviceDeploymentStatusRebooting,
++		},
++		"last attempt fails: record failure": {
++			current: model.DeviceDeploymentStatusInstalling, attempts: 3, retries: 2,
++			request: request, report: model.DeviceDeploymentStatusFailure,
++			recorded: true,
++		},
++		"no retries configured: record failure": {
++			current: model.DeviceDeploymentStatusInstalling, attempts: 1,
++			request: request, report: model.DeviceDeploymentStatusFailure,
++			recorded: true,
++		},
++		"success with retries configured: record success": {
++			current: model.DeviceDeploymentStatusInstalling, attempts: 2, retries: 2,
++			request: request, report: model.DeviceDeploymentStatusSuccess,
++			recorded: true,
++		},
++		"repeated failure while waiting for retry: ignored": {
++			current: model.DeviceDeploymentStatusPending, attempts: 2, retries: 2,
++			report: model.DeviceDeploymentStatusFailure,
++		},
++		"changed concurrently: skipped": {
++			current: model.DeviceDeploymentStatusInstalling, attempts: 1, retries: 2,
++			request: request, report: model.DeviceDeploymentStatusFailure,
++			retryCalled: true, retryErr: mongo.ErrStorageNotFound,
++		},
++		"storage error": {
++			current: model.DeviceDeploymentStatusInstalling, attempts: 1, retries: 2,
++			request: request, report: model.DeviceDeploymentStatusFailure,
++			retryCalled: true, retryErr: errors.New("boom"),
++			err: errors.New("failed to reset device deployment for retry: boom"),
++		},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			ctx := context.Background()
++			deployment, err := model.NewDeploymentFromConstructor(&model.DeploymentConstructor{
++				Name: "foo", ArtifactName: "bar", Devices: []string{devID}, Retries: tc.retries,
++			})
++			assert.NoError(t, err)
++			deployment.MaxDevices = 1
++			deployment.Stats.Set(tc.current, 1)
++
++			dd := model.NewDeviceDeployment(devID, deployment.Id)
++			dd.Status = tc.current
++			dd.Attempts = tc.attempts
++			dd.Retries = tc.retries
++			dd.Request = tc.request
++
++			db := &mocks.DataStore{}
++			db.On("GetDeviceDeployment", ctx, deployment.Id, devID, false).Return(dd, nil).Once()
++			if tc.retryCalled {
++				db.On("RetryDeviceDeployment", ctx, devID, deployment.Id, tc.current, tc.attempts).
++					Return(tc.retryOld, tc.retryErr).Once()
++				if tc.retryErr == nil && tc.retryOld != model.DeviceDeploymentStatusPending {
++					db.On("UpdateStatsInc", ctx, deployment.Id,
++						tc.retryOld, model.DeviceDeploymentStatusPending).
++						Return(deployment.Stats, nil).Once()
++				}
++			}
++			if tc.recorded {
++				db.On("UpdateDeviceDeploymentStatus", ctx, devID, deployment.Id,
++					mock.MatchedBy(func(s model.DeviceDeploymentState) bool {
++						return s.Status == tc.report
++					}), tc.current).Return(tc.current, nil).Once()
++				db.On("FindDeploymentByID", ctx, deployment.Id).Return(deployment, nil).Once()
++				db.On("UpdateStatsInc", ctx, deployment.Id, tc.current, tc.report).
++					Run(func(mock.Arguments) {
++						deployment.Stats.Set(tc.current, 0)
++						deployment.Stats.Inc(tc.report)
++					}).Return(deployment.Stats, nil).Once()
++				db.On("SetDeploymentStatus", ctx, deployment.Id,
++					model.DeploymentStatusFinished, mock.AnythingOfType("time.Time")).
++					Return(nil).Once()
++				db.On("SaveLastDeviceDeploymentStatus", ctx, mock.Anything).Return(nil).Once()
++			}
++
++			ds := NewDeployments(db, nil, 0, false)
++			err = ds.UpdateDeviceDeploymentStatus(ctx, deployment.Id, devID,
++				model.DeviceDeploymentState{Status: tc.report})
++			if tc.err != nil {
++				assert.EqualError(t, err, tc.err.Error())
++			} else {
++				assert.NoError(t, err)
++			}
++			if !tc.retryCalled {
++				db.AssertNotCalled(t, "RetryDeviceDeployment",
++					mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
++			}
++			if !tc.recorded {
++				db.AssertNotCalled(t, "UpdateDeviceDeploymentStatus",
++					mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
++				db.AssertNotCalled(t, "SetDeploymentStatus",
++					mock.Anything, mock.Anything, mock.Anything, mock.Anything)
++			}
++			db.AssertExpectations(t)
++		})
++	}
++}
++
++// liubiao：新建设备部署时从部署复制重试次数，当前尝试次数为 1。
++func TestNewDeviceDeploymentCopiesRetries(t *testing.T) {
++	t.Parallel()
++	ctx := context.Background()
++	created := time.Now().Add(-time.Hour)
++	deploy := &model.Deployment{
++		DeploymentConstructor: &model.DeploymentConstructor{
++			Name: "foo", ArtifactName: "bar", Retries: 4,
++		},
++		Id:          "dep",
++		Created:     &created,
++		DeviceCount: intPtr(0),
++		MaxDevices:  1,
++		Status:      model.DeploymentStatusPending,
++		Stats:       model.NewDeviceDeploymentStats(),
++	}
++	db := &mocks.DataStore{}
++	db.On("FindLatestInactiveDeviceDeployment", ctx, "dev").Return(nil, nil)
++	db.On("FindNewerActiveDeployment", ctx, mock.AnythingOfType("*time.Time"), "dev").
++		Return(deploy, nil).Once()
++	db.On("GetDeviceDeployment", ctx, "dep", "dev", true).Return(nil, mongo.ErrStorageNotFound)
++	db.On("InsertDeviceDeployment", ctx,
++		mock.MatchedBy(func(dd *model.DeviceDeployment) bool {
++			return dd.Retries == 4 && dd.Attempts == 1
++		}), true).Return(nil).Once()
++
++	ds := NewDeployments(db, nil, 0, false)
++	_, dd, err := ds.getNewDeploymentForDevice(ctx, "dev")
++	assert.NoError(t, err)
++	if assert.NotNil(t, dd) {
++		assert.Equal(t, 4, dd.Retries)
++		assert.Equal(t, 1, dd.Attempts)
++	}
++	db.AssertExpectations(t)
++}
+diff --git a/backend/services/deployments/model/deployment.go b/backend/services/deployments/model/deployment.go
+index eb6c20a8..af34b2cc 100644
+--- a/backend/services/deployments/model/deployment.go
++++ b/backend/services/deployments/model/deployment.go
+@@ -93,6 +93,9 @@ type DeploymentConstructor struct {
+ 
+ 	// liubiao: 计划部署的阶段定义（只支持一个阶段，见 deployment_schedule.go）
+ 	Phases []DeploymentPhase `json:"phases,omitempty" bson:"phases,omitempty"`
++
++	// liubiao: 每台设备失败后最多重试的次数（总尝试次数 = Retries+1），见 deployment_retries.go
++	Retries int `json:"retries,omitempty" bson:"retries,omitempty"`
+ }
+ 
+ // Validate checks structure according to valid tags
+@@ -102,6 +105,7 @@ func (c DeploymentConstructor) Validate() error {
+ 		validation.Field(&c.Name, validation.Required, lengthIn1To4096),
+ 		validation.Field(&c.ArtifactName, validation.Required, lengthIn1To4096),
+ 		validation.Field(&c.Devices, validation.Each(validation.Required)),
++		validation.Field(&c.Retries, validation.Min(0), validation.Max(MaxRetries)), // liubiao
+ 	)
+ }
+ 
+diff --git a/backend/services/deployments/model/deployment_retries.go b/backend/services/deployments/model/deployment_retries.go
+new file mode 100644
+index 00000000..c71c39d1
+--- /dev/null
++++ b/backend/services/deployments/model/deployment_retries.go
+@@ -0,0 +1,47 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++// liubiao：部署失败重试，仿照 Mender 企业版的做法：
++// 创建部署时指定 retries（每台设备失败后最多重试几次），设备上报 failure 时
++// 如果还有剩余次数，就把这条设备部署恢复成待下发并把 attempts 加 1，
++// 统计里不计入失败；设备下一次轮询拿到同一个部署。次数用完才真正记为失败。
++
++package model
++
++// MaxRetries 是每台设备最多的重试次数，与前端“尝试次数”输入框上限 100 次一致。
++const MaxRetries = 99
++
++// CurrentAttempt 返回当前是第几次尝试；旧记录没有 attempts 字段时视为第 1 次。
++func (d *DeviceDeployment) CurrentAttempt() int {
++	if d.Attempts < 1 {
++		return 1
++	}
++	return d.Attempts
++}
++
++// ShouldRetry 判断设备上报 status 后是否应该重新下发：
++// 只有 failure 才重试，并且当前尝试次数还没超过 Retries。
++func (d *DeviceDeployment) ShouldRetry(status DeviceDeploymentStatus) bool {
++	return status == DeviceDeploymentStatusFailure &&
++		d.Retries > 0 &&
++		d.CurrentAttempt() <= d.Retries
++}
++
++// IsWaitingForRetry 判断设备部署是否已经恢复成待下发、但设备还没重新取走：
++// 这期间收到的状态都来自上一次尝试（例如网络重发的 failure），不能再消耗重试次数。
++func (d *DeviceDeployment) IsWaitingForRetry() bool {
++	return d.Status == DeviceDeploymentStatusPending &&
++		d.CurrentAttempt() > 1 &&
++		d.Request == nil
++}
+diff --git a/backend/services/deployments/model/deployment_retries_test.go b/backend/services/deployments/model/deployment_retries_test.go
+new file mode 100644
+index 00000000..d3c0b11c
+--- /dev/null
++++ b/backend/services/deployments/model/deployment_retries_test.go
+@@ -0,0 +1,146 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package model
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestValidateRetries(t *testing.T) {
++	t.Parallel()
++	testCases := map[string]struct {
++		retries int
++		isErr   bool
++	}{
++		"ok, zero":        {retries: 0},
++		"ok, three":       {retries: 3},
++		"ok, max":         {retries: MaxRetries},
++		"error, negative": {retries: -1, isErr: true},
++		"error, too many": {retries: MaxRetries + 1, isErr: true},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			c := DeploymentConstructor{
++				Name: "foo", ArtifactName: "bar", Devices: []string{"d1"}, Retries: tc.retries,
++			}
++			err := c.ValidateNew()
++			if tc.isErr {
++				if assert.Error(t, err) {
++					assert.Contains(t, err.Error(), "retries")
++				}
++			} else {
++				assert.NoError(t, err)
++			}
++		})
++	}
++}
++
++func TestDeviceDeploymentShouldRetry(t *testing.T) {
++	t.Parallel()
++	testCases := map[string]struct {
++		attempts int
++		retries  int
++		status   DeviceDeploymentStatus
++		retry    bool
++	}{
++		"no retries configured":       {attempts: 1, status: DeviceDeploymentStatusFailure},
++		"first failure of 3 attempts": {attempts: 1, retries: 2, status: DeviceDeploymentStatusFailure, retry: true},
++		"second failure of 3 attempts": {
++			attempts: 2, retries: 2, status: DeviceDeploymentStatusFailure, retry: true,
++		},
++		"last attempt fails for real": {attempts: 3, retries: 2, status: DeviceDeploymentStatusFailure},
++		"legacy record without attempts": {
++			attempts: 0, retries: 1, status: DeviceDeploymentStatusFailure, retry: true,
++		},
++		"success is never retried":     {attempts: 1, retries: 2, status: DeviceDeploymentStatusSuccess},
++		"aborted is never retried":     {attempts: 1, retries: 2, status: DeviceDeploymentStatusAborted},
++		"noartifact is never retried":  {attempts: 1, retries: 2, status: DeviceDeploymentStatusNoArtifact},
++		"installing is not a decision": {attempts: 1, retries: 2, status: DeviceDeploymentStatusInstalling},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			dd := DeviceDeployment{Attempts: tc.attempts, Retries: tc.retries}
++			assert.Equal(t, tc.retry, dd.ShouldRetry(tc.status))
++		})
++	}
++}
++
++func TestDeviceDeploymentIsWaitingForRetry(t *testing.T) {
++	t.Parallel()
++	request := &DeploymentNextRequest{}
++	testCases := map[string]struct {
++		dd      DeviceDeployment
++		waiting bool
++	}{
++		"retried, device has not fetched yet": {
++			dd:      DeviceDeployment{Status: DeviceDeploymentStatusPending, Attempts: 2, Retries: 2},
++			waiting: true,
++		},
++		"retried, device fetched the new attempt": {
++			dd: DeviceDeployment{
++				Status: DeviceDeploymentStatusPending, Attempts: 2, Retries: 2, Request: request,
++			},
++		},
++		"first attempt, not fetched yet": {
++			dd: DeviceDeployment{Status: DeviceDeploymentStatusPending, Attempts: 1, Retries: 2},
++		},
++		"retried, already downloading": {
++			dd: DeviceDeployment{Status: DeviceDeploymentStatusDownloading, Attempts: 2, Retries: 2},
++		},
++	}
++	for name, tc := range testCases {
++		tc := tc
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			assert.Equal(t, tc.waiting, tc.dd.IsWaitingForRetry())
++		})
++	}
++}
++
++// 设备列表输出 attempts / retries，部署输出 retries，供前端“尝试次数”显示。
++func TestRetriesJSON(t *testing.T) {
++	t.Parallel()
++	dd := NewDeviceDeployment("dev", "f826484e-1157-4109-af21-304e6d711560")
++	dd.Attempts = 2
++	dd.Retries = 3
++	raw, err := json.Marshal(dd)
++	assert.NoError(t, err)
++	var out map[string]interface{}
++	assert.NoError(t, json.Unmarshal(raw, &out))
++	assert.EqualValues(t, 2, out["attempts"])
++	assert.EqualValues(t, 3, out["retries"])
++
++	d, err := NewDeploymentFromConstructor(&DeploymentConstructor{
++		Name: "foo", ArtifactName: "bar", Retries: 3,
++	})
++	assert.NoError(t, err)
++	raw, err = json.Marshal(d)
++	assert.NoError(t, err)
++	out = nil
++	assert.NoError(t, json.Unmarshal(raw, &out))
++	assert.EqualValues(t, 3, out["retries"])
++
++	var c DeploymentConstructor
++	assert.NoError(t, json.Unmarshal(
++		[]byte(`{"name":"dev","artifact_name":"app","devices":["d1"],"retries":2}`), &c))
++	assert.Equal(t, 2, c.Retries)
++}
+diff --git a/backend/services/deployments/model/device_deployment.go b/backend/services/deployments/model/device_deployment.go
+index 10b2cc6f..13f92e8e 100644
+--- a/backend/services/deployments/model/device_deployment.go
++++ b/backend/services/deployments/model/device_deployment.go
+@@ -251,6 +251,12 @@ type DeviceDeployment struct {
+ 
+ 	// Device reported substate
+ 	SubState string `json:"substate,omitempty" bson:"substate,omitempty"`
++
++	// liubiao: 当前是第几次尝试（从 1 开始），失败重试时加 1
++	Attempts int `json:"attempts,omitempty" bson:"attempts,omitempty"`
++
++	// liubiao: 创建时从部署复制的重试次数，便于设备列表显示和失败时判断
++	Retries int `json:"retries,omitempty" bson:"retries,omitempty"`
+ }
+ 
+ func NewDeviceDeployment(deviceId, deploymentId string) *DeviceDeployment {
+diff --git a/backend/services/deployments/store/datastore.go b/backend/services/deployments/store/datastore.go
+index 3ffbeadb..2b85a7f2 100644
+--- a/backend/services/deployments/store/datastore.go
++++ b/backend/services/deployments/store/datastore.go
+@@ -100,6 +100,14 @@ type DataStore interface {
+ 		state model.DeviceDeploymentState,
+ 		currentStatus model.DeviceDeploymentStatus,
+ 	) (model.DeviceDeploymentStatus, error)
++	// liubiao: 失败重试时把设备部署恢复成待下发，见 store/mongo/retries_liubiao.go
++	RetryDeviceDeployment(
++		ctx context.Context,
++		deviceID string,
++		deploymentID string,
++		currentStatus model.DeviceDeploymentStatus,
++		attempts int,
++	) (model.DeviceDeploymentStatus, error)
+ 	UpdateDeviceDeploymentLogAvailability(ctx context.Context,
+ 		deviceID string, deploymentID string, log bool) error
+ 	AssignArtifact(
+diff --git a/backend/services/deployments/store/mocks/DataStore.go b/backend/services/deployments/store/mocks/DataStore.go
+index afc8f103..b908068f 100644
+--- a/backend/services/deployments/store/mocks/DataStore.go
++++ b/backend/services/deployments/store/mocks/DataStore.go
+@@ -1531,6 +1531,35 @@ func (_m *DataStore) ReplaceReleaseTags(ctx context.Context, releaseName string,
+ 	return r0
+ }
+ 
++// RetryDeviceDeployment provides a mock function with given fields: ctx, deviceID, deploymentID, currentStatus, attempts
++// liubiao: 手工添加，与 mockery 生成的格式一致
++func (_m *DataStore) RetryDeviceDeployment(ctx context.Context, deviceID string, deploymentID string, currentStatus model.DeviceDeploymentStatus, attempts int) (model.DeviceDeploymentStatus, error) {
++	ret := _m.Called(ctx, deviceID, deploymentID, currentStatus, attempts)
++
++	if len(ret) == 0 {
++		panic("no return value specified for RetryDeviceDeployment")
++	}
++
++	var r0 model.DeviceDeploymentStatus
++	var r1 error
++	if rf, ok := ret.Get(0).(func(context.Context, string, string, model.DeviceDeploymentStatus, int) (model.DeviceDeploymentStatus, error)); ok {
++		return rf(ctx, deviceID, deploymentID, currentStatus, attempts)
++	}
++	if rf, ok := ret.Get(0).(func(context.Context, string, string, model.DeviceDeploymentStatus, int) model.DeviceDeploymentStatus); ok {
++		r0 = rf(ctx, deviceID, deploymentID, currentStatus, attempts)
++	} else {
++		r0 = ret.Get(0).(model.DeviceDeploymentStatus)
++	}
++
++	if rf, ok := ret.Get(1).(func(context.Context, string, string, model.DeviceDeploymentStatus, int) error); ok {
++		r1 = rf(ctx, deviceID, deploymentID, currentStatus, attempts)
++	} else {
++		r1 = ret.Error(1)
++	}
++
++	return r0, r1
++}
++
+ // SaveDeviceDeploymentLog provides a mock function with given fields: ctx, log
+ func (_m *DataStore) SaveDeviceDeploymentLog(ctx context.Context, log model.DeploymentLog) error {
+ 	ret := _m.Called(ctx, log)
+diff --git a/backend/services/deployments/store/mongo/retries_liubiao.go b/backend/services/deployments/store/mongo/retries_liubiao.go
+new file mode 100644
+index 00000000..7a1a0d4c
+--- /dev/null
++++ b/backend/services/deployments/store/mongo/retries_liubiao.go
+@@ -0,0 +1,92 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package mongo
++
++import (
++	"context"
++
++	"go.mongodb.org/mongo-driver/bson"
++	"go.mongodb.org/mongo-driver/mongo"
++
++	mstore "github.com/mendersoftware/mender-server/pkg/store"
++
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++)
++
++// liubiao: 设备部署的当前尝试次数（失败重试时加 1）
++const StorageKeyDeviceDeploymentAttempts = "attempts"
++
++// RetryDeviceDeployment liubiao：失败重试时把设备部署恢复成待下发。
++//
++// 只有状态仍是 currentStatus、attempts 仍是读取时的值才会更新，保证同一次失败
++// 只消耗一次重试次数；不满足时返回 ErrStorageNotFound。更新内容：status=pending、
++// active=true、attempts 加 1，清掉上次的 substate 和设备请求（request），
++// 设备重新取部署时会写入新的请求。返回更新前的状态。
++func (db *DataStoreMongo) RetryDeviceDeployment(
++	ctx context.Context,
++	deviceID string,
++	deploymentID string,
++	currentStatus model.DeviceDeploymentStatus,
++	attempts int,
++) (model.DeviceDeploymentStatus, error) {
++	if len(deviceID) == 0 || len(deploymentID) == 0 {
++		return model.DeviceDeploymentStatusNull, ErrStorageInvalidID
++	}
++
++	database := db.client.Database(mstore.DbFromContext(ctx, DatabaseName))
++	collDevs := database.Collection(CollectionDevices)
++
++	query := bson.D{
++		{Key: StorageKeyDeviceDeploymentDeviceId, Value: deviceID},
++		{Key: StorageKeyDeviceDeploymentDeploymentID, Value: deploymentID},
++		{Key: StorageKeyDeviceDeploymentDeleted, Value: bson.D{
++			{Key: "$exists", Value: false},
++		}},
++		{Key: StorageKeyDeviceDeploymentStatus, Value: currentStatus},
++	}
++	if attempts > 0 {
++		query = append(query, bson.E{Key: StorageKeyDeviceDeploymentAttempts, Value: attempts})
++	} else {
++		query = append(query, bson.E{Key: StorageKeyDeviceDeploymentAttempts, Value: bson.D{
++			{Key: "$exists", Value: false},
++		}})
++	}
++
++	next := attempts + 1
++	if attempts < 1 {
++		next = 2
++	}
++	update := bson.D{
++		{Key: "$set", Value: bson.M{
++			StorageKeyDeviceDeploymentStatus:   model.DeviceDeploymentStatusPending,
++			StorageKeyDeviceDeploymentActive:   true,
++			StorageKeyDeviceDeploymentAttempts: next,
++		}},
++		{Key: "$unset", Value: bson.M{
++			StorageKeyDeviceDeploymentSubState: "",
++			StorageKeyDeviceDeploymentRequest:  "",
++			StorageKeyDeviceDeploymentFinished: "",
++		}},
++	}
++
++	var old model.DeviceDeployment
++	if err := collDevs.FindOneAndUpdate(ctx, query, update).Decode(&old); err != nil {
++		if err == mongo.ErrNoDocuments {
++			return model.DeviceDeploymentStatusNull, ErrStorageNotFound
++		}
++		return model.DeviceDeploymentStatusNull, err
++	}
++	return old.Status, nil
++}
+diff --git a/backend/services/deployments/store/mongo/retries_liubiao_test.go b/backend/services/deployments/store/mongo/retries_liubiao_test.go
+new file mode 100644
+index 00000000..c5021be2
+--- /dev/null
++++ b/backend/services/deployments/store/mongo/retries_liubiao_test.go
+@@ -0,0 +1,99 @@
++// Copyright 2026 Skyris liubiao
++//
++//    Licensed under the Apache License, Version 2.0 (the "License");
++//    you may not use this file except in compliance with the License.
++//    You may obtain a copy of the License at
++//
++//        http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS,
++//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//    See the License for the specific language governing permissions and
++//    limitations under the License.
++
++package mongo
++
++import (
++	"context"
++	"testing"
++
++	"github.com/google/uuid"
++	"github.com/stretchr/testify/assert"
++
++	"github.com/mendersoftware/mender-server/services/deployments/model"
++)
++
++// liubiao：失败重试把设备部署恢复成待下发；同一次失败只能处理一次。
++func TestRetryDeviceDeployment(t *testing.T) {
++	if testing.Short() {
++		t.Skip("skipping TestRetryDeviceDeployment in short mode.")
++	}
++	db.Wipe()
++	ctx := context.Background()
++	ds := NewDataStoreMongoWithClient(db.Client())
++
++	deploymentID := uuid.NewString()
++	dd := model.NewDeviceDeployment("dev-1", deploymentID)
++	dd.Status = model.DeviceDeploymentStatusInstalling
++	dd.Active = true
++	dd.Attempts = 1
++	dd.Retries = 2
++	dd.SubState = "installing rootfs"
++	dd.Request = &model.DeploymentNextRequest{
++		DeviceProvides: &model.InstalledDeviceDeployment{ArtifactName: "old", DeviceType: "x86"},
++	}
++	dd.IsLogAvailable = true
++	assert.NoError(t, ds.InsertDeviceDeployment(ctx, dd, false))
++
++	// 状态或尝试次数不符：不更新
++	_, err := ds.RetryDeviceDeployment(ctx, "dev-1", deploymentID,
++		model.DeviceDeploymentStatusDownloading, 1)
++	assert.Equal(t, ErrStorageNotFound, err)
++	_, err = ds.RetryDeviceDeployment(ctx, "dev-1", deploymentID,
++		model.DeviceDeploymentStatusInstalling, 2)
++	assert.Equal(t, ErrStorageNotFound, err)
++
++	old, err := ds.RetryDeviceDeployment(ctx, "dev-1", deploymentID,
++		model.DeviceDeploymentStatusInstalling, 1)
++	assert.NoError(t, err)
++	assert.Equal(t, model.DeviceDeploymentStatusInstalling, old)
++
++	got, err := ds.GetDeviceDeployment(ctx, deploymentID, "dev-1", false)
++	assert.NoError(t, err)
++	assert.Equal(t, model.DeviceDeploymentStatusPending, got.Status)
++	assert.True(t, got.Active)
++	assert.Equal(t, 2, got.Attempts)
++	assert.Equal(t, 2, got.Retries)
++	assert.Empty(t, got.SubState)
++	assert.Nil(t, got.Request)
++	assert.True(t, got.IsLogAvailable, "上一次尝试的日志保留")
++	assert.True(t, got.IsWaitingForRetry())
++
++	// 同一次失败重复处理：已不是 installing/1，不再更新
++	_, err = ds.RetryDeviceDeployment(ctx, "dev-1", deploymentID,
++		model.DeviceDeploymentStatusInstalling, 1)
++	assert.Equal(t, ErrStorageNotFound, err)
++
++	// 设备重新取走后会作为最早的未完成设备部署被找到
++	active, err := ds.FindOldestActiveDeviceDeployment(ctx, "dev-1")
++	assert.NoError(t, err)
++	if assert.NotNil(t, active) {
++		assert.Equal(t, dd.Id, active.Id)
++	}
++
++	// 旧记录没有 attempts 字段时按第 1 次处理
++	legacy := model.NewDeviceDeployment("dev-2", deploymentID)
++	legacy.Status = model.DeviceDeploymentStatusDownloading
++	legacy.Retries = 1
++	assert.NoError(t, ds.InsertDeviceDeployment(ctx, legacy, false))
++	_, err = ds.RetryDeviceDeployment(ctx, "dev-2", deploymentID,
++		model.DeviceDeploymentStatusDownloading, 0)
++	assert.NoError(t, err)
++	got, err = ds.GetDeviceDeployment(ctx, deploymentID, "dev-2", false)
++	assert.NoError(t, err)
++	assert.Equal(t, 2, got.Attempts)
++
++	_, err = ds.RetryDeviceDeployment(ctx, "", deploymentID, model.DeviceDeploymentStatusPending, 1)
++	assert.Equal(t, ErrStorageInvalidID, err)
++}
